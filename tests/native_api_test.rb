@@ -277,6 +277,13 @@ class NativeApiTest < ConnectorTest
     assert_lost { @api.me(ACCESS) }
   end
 
+  def test_malformed_response_headers_are_lost
+    [{ "Content-Length" => "bad" }, { "Content-Range" => "bytes x" }].each do |header|
+      @service.handler = ->(_request) { [:raw, header, "{}"] }
+      assert_lost { @api.refresh(REFRESH) }
+    end
+  end
+
   def test_a_streamed_answer_is_cut_off_at_the_bound
     @service.handler = lambda do |_request|
       FakeService.json(200, JSON.generate({ "pad" => "x" * 70_000 }), "Transfer-Encoding" => "chunked")

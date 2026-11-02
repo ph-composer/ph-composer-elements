@@ -87,6 +87,7 @@ class FakeService
     status, extra, content = @handler.call(request)
     return sleep(1) if status == :hang
     return drip(socket) if status == :drip
+    return raw(socket, extra, content) if status == :raw
     return if status == :close
 
     content = JSON.generate(content) unless content.is_a?(String)
@@ -108,6 +109,13 @@ class FakeService
     @errors << error
   ensure
     socket.close unless socket.closed?
+  end
+
+  # Headers exactly as given, with no Content-Length of its own.
+  def raw(socket, headers, content)
+    head = ["HTTP/1.1 200 OK", "Content-Type: application/json", "Connection: close"]
+    headers.each { |name, value| head << "#{name}: #{value}" }
+    socket.write("#{head.join("\r\n")}\r\n\r\n#{content}")
   end
 
   # Response headers a byte at a time, never finishing.

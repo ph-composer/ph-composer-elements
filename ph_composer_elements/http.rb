@@ -63,8 +63,8 @@ module PhComposerElements
     # Connecting, TLS and a proxy's CONNECT all happen in `start`, before the request is written.
     UNSENT_ERRORS = [SocketError, SystemCallError, IOError, EOFError, OpenSSL::SSL::SSLError, Net::OpenTimeout,
                      Net::ReadTimeout, Net::HTTPBadResponse, Net::ProtocolError].freeze
-    LOST_ERRORS = [Net::ReadTimeout, Net::WriteTimeout, Net::HTTPBadResponse, Net::ProtocolError, EOFError,
-                   IOError, SystemCallError, OpenSSL::SSL::SSLError, Zlib::Error].freeze
+    LOST_ERRORS = [Net::ReadTimeout, Net::WriteTimeout, Net::HTTPBadResponse, Net::HTTPHeaderSyntaxError,
+                   Net::ProtocolError, EOFError, IOError, SystemCallError, OpenSSL::SSL::SSLError, Zlib::Error].freeze
 
     # Each read waits at most `read_timeout`; a whole answer arrives within `total` seconds.
     def initialize(config, ca_file: nil, open_timeout: OPEN_TIMEOUT, read_timeout: READ_TIMEOUT, total: TOTAL)

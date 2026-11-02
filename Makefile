@@ -25,6 +25,10 @@ surfaces:
 test:
 	@$(RUBY) -w -Itests tests/all_tests.rb
 
+# Against a running local PH-Elements stack; see tests/integration/local_stack.rb. Not part of `ci`.
+integration:
+	@$(RUBY) -w tests/integration/local_stack.rb
+
 # A local `.rbz` for Extension Manager > Install Extension. Not a release.
 rbz:
 	@rm -rf build && mkdir -p build

@@ -360,7 +360,9 @@ class ConnectionTest < ConnectorTest
     def @store.delete(*)
       raise "keychain said no"
     end
-    assert_raises(PhComposerElements::NativeApi::ServiceRefusal) { connection.with_access { nil } }
+    sent = refresh_count
+    assert_raises(PhComposerElements::Refusal) { connection.with_access { nil } }
+    assert_equal sent, refresh_count, "a credential that cannot be marked spent is not sent"
     drive { @settings.read("connection_id").nil? }
     assert_equal "disconnected", build.status["state"]
   end
@@ -407,6 +409,45 @@ class ConnectionTest < ConnectorTest
     error = assert_raises(PhComposerElements::Refusal) { value_within(loading) }
     assert_equal "connection.changed", error.code
     assert_nil reader.last
+  end
+
+  def test_a_crash_during_a_refresh_leaves_a_connection_that_needs_a_new_sign_in
+    connection = connect
+    @now += 400
+    gate = Queue.new
+    @broker.override("POST /broker/token") do |request, _query|
+      gate.pop
+      pass_through(request)
+    end
+    reading = Thread.new { connection.with_access { nil } }
+    reading.report_on_exception = false
+    drive { gate.num_waiting.positive? }
+    assert_equal "reauthorization_required", build.status["state"], "a restart now must not resend it"
+    gate << :go
+    value_within(reading)
+    assert_equal 2, @broker.live.first.generation
+  end
+
+  def test_a_first_read_that_finds_the_firm_paused_makes_the_connection_unavailable
+    @broker.override("GET /me") do |request, _query|
+      status, headers, body = @broker.send(:authorized, request) { |family| @broker.send(:me, family) }
+      [status, headers, body.merge("fetch" => "paused")]
+    end
+    connection = connect
+    drive { connection.status["state"] == "unavailable" }
+    assert_equal "library.paused", connection.diagnostic
+  end
+
+  def test_a_kind_over_composers_budget_is_refused_while_it_loads
+    connection = connect
+    reader = PhComposerElements::Reader.new(connection, api)
+    def reader.batch_bytes
+      300
+    end
+    error = assert_raises(PhComposerElements::Refusal) { reader.load(%w[materials]) }
+    assert_equal "library.limit", error.code
+    pages = @broker.requests.count { |request| request.path.include?("/snapshots/") }
+    assert_equal 1, pages, "refused on the first page, before reading the rest"
   end
 
   def test_a_missing_library_makes_the_connection_unavailable

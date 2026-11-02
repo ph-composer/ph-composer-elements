@@ -261,13 +261,17 @@ module PhComposerElements
 
       tokens = @api.exchange(:code => callback.code, :verifier => pkce.verifier, :redirect_uri => waiting.redirect_uri)
       adopt(attempt, tokens)
-      organization = begin
-        @api.me(tokens.access_token)["organization_name"]
+      me = begin
+        @api.me(tokens.access_token)
       rescue NativeApi::ServiceRefusal, Http::Unsent, Http::Lost => error
         report(error.code, tokens.connection_id)
         nil
       end
-      recovered(tokens.connection_id, :label => organization) if organization
+      return nil unless me
+
+      recovered(tokens.connection_id, :label => me["organization_name"])
+      report(me["fetch"] == "paused" ? "library.paused" : "library.gone", tokens.connection_id) unless
+        me["fetch"] == "available"
       nil
     ensure
       waiting&.close
@@ -378,6 +382,13 @@ module PhComposerElements
         raise Refusal, "connection.reauthorization_required" unless @refresh_token
         raise Refusal, @backoff_code if @retry_at && @clock.call < @retry_at
 
+        # The stored item becomes the no-credential marker before the credential is sent, so a
+        # crash before the answer is stored leaves a connection that needs a new sign-in, never one
+        # that sends a consumed credential again.
+        unless @credentials.spend(@connection_id)
+          drop_credentials
+          raise Refusal, "credential.write_failed"
+        end
         @refreshing = true
         @in_flight = @refresh_token
         @refresh_token = nil
@@ -458,9 +469,14 @@ module PhComposerElements
     end
 
     # Under the lock. The request never reached the service, or the service refused it without
-    # acting: the credential is still good, after a backoff.
+    # acting: the credential is still good, after a backoff, and goes back into the store.
     def put_back(token, code, retry_after)
       @in_flight = nil
+      begin
+        @credentials.write(@connection_id, :refresh_token => token, :library_id => @library_id)
+      rescue Refusal
+        return drop_credentials(token)
+      end
       @refresh_token = token if @refresh_token.nil?
       @retry_at = @clock.call + [BACKOFF, retry_after.to_i].max
       @backoff_code = code

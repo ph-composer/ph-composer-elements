@@ -145,6 +145,7 @@ module PhComposerElements
       library_id = pin[1]
       rows = []
       seen = {}
+      bytes = 0
       cursor = nil
       loop do
         page = on(pin) { |access, library|
@@ -158,6 +159,9 @@ module PhComposerElements
           revisions["#{kind}/#{library_id}/#{record}"] = row["record_revision"]
           rows << { "library_id" => library_id, "library_name" => library_name, "record_id" => record,
                     "wire_schema_version" => wire_version, "snapshot" => row["wire"] }
+          # Composer budgets each kind's Batch; refuse as soon as this one is over it.
+          bytes += JSON.generate(rows.last).bytesize + 1
+          refuse("library.limit", pin[0]) if bytes > batch_bytes
         end
         inconsistent!(pin) if rows.length > count
         cursor = page["next_cursor"]
@@ -166,8 +170,11 @@ module PhComposerElements
         inconsistent!(pin) if page["rows"].empty?
       end
       inconsistent!(pin) unless rows.length == count
-      refuse("library.limit", pin[0]) if JSON.generate({ "rows" => rows }).bytesize > BATCH_BYTES
       rows
+    end
+
+    def batch_bytes
+      BATCH_BYTES
     end
 
     def inconsistent!(pin)

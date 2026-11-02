@@ -1,0 +1,578 @@
+# frozen_string_literal: true
+
+require_relative "test_helper"
+require_relative "support/fake_broker"
+require_relative "../ph_composer_elements/seam"
+
+class ConnectionTest < ConnectorTest
+  PROVIDER = "ph_elements.library"
+
+  # PH-Composer's credential store, in memory: one value per (provider, connection).
+  class FakeStore
+    attr_reader :items
+    attr_accessor :fail_writes
+
+    def initialize
+      @items = {}
+      @fail_writes = false
+    end
+
+    def write(provider_id, connection_id, value)
+      raise "keychain said no" if fail_writes
+
+      @items[[provider_id, connection_id]] = value.b
+      nil
+    end
+
+    def read(provider_id, connection_id)
+      @items[[provider_id, connection_id]]
+    end
+
+    def delete(provider_id, connection_id)
+      !@items.delete([provider_id, connection_id]).nil?
+    end
+  end
+
+  def setup
+    @broker = FakeBroker.new
+    @store = FakeStore.new
+    @settings = PhComposerElements::Settings.new
+    @now = 1_000.0
+    @changes = 0
+    @changed_threads = []
+    @opened = []
+  end
+
+  def teardown
+    @broker.close
+    super
+  end
+
+  def test_connect_runs_the_consent_and_stores_only_the_refresh_credential_by_connection_id
+    connection = connect
+    status = connection.status
+    assert_equal "connected", status["state"]
+    assert_equal "Synthetic Firm", status["label"]
+    family = @broker.live.first
+    assert_equal family.connection_id, status["connection_id"]
+    assert_equal [[PROVIDER, family.connection_id]], @store.items.keys
+    stored = JSON.parse(@store.items.values.first)
+    assert_equal family.refresh, stored["refresh_token"]
+    refute_includes @store.items.values.first, family.access
+    assert_equal family.connection_id, @settings.read("connection_id")
+    assert_match %r{\A#{Regexp.escape(@broker.service.origin)}/connect/lh\.}, @opened.first
+    assert_operator @changes, :>=, 1
+
+    sent = @broker.requests.find { |request| request.path.end_with?("/broker/transactions") }.json
+    assert_equal "S256", sent["code_challenge_method"]
+    assert_match %r{\Ahttp://127\.0\.0\.1:\d+/ph-elements/callback\z}, sent["redirect_uri"]
+    assert_match(/\APH-Composer on SketchUp/, sent["installation_label"])
+  end
+
+  def test_the_consent_pages_cancel_leaves_the_connection_disconnected
+    connection = connect(:error => "access_denied")
+    assert_equal "disconnected", connection.status["state"]
+    assert_equal "library.not_connected", connection.diagnostic
+    assert_empty @store.items
+    assert_empty @broker.families
+  end
+
+  def test_a_refused_exchange_leaves_the_connection_disconnected
+    @broker.override("POST /broker/token") do |_request, _query|
+      FakeService.json(400, { "code" => "broker.pkce_invalid", "correlation_id" => "c", "message" => "m" })
+    end
+    connection = connect
+    assert_equal "disconnected", connection.status["state"]
+    assert_empty @store.items
+  end
+
+  def test_a_failed_credential_write_needs_a_new_sign_in_and_revokes_the_new_connection
+    @store.fail_writes = true
+    connection = connect
+    drive { @broker.families.first&.revoked }
+    assert_equal "reauthorization_required", connection.status["state"]
+    assert_empty @store.items
+    assert @broker.families.first.revoked
+  end
+
+  def test_refresh_rotates_and_stores_the_new_refresh_credential
+    connection = connect
+    first = @broker.live.first.refresh
+    @now += 400
+    library = connection.with_access { |_access, library_id| library_id }
+    assert_equal FakeBroker::LIBRARY, library
+    family = @broker.live.first
+    assert_equal 2, family.generation
+    refute_equal first, family.refresh
+    assert_equal family.refresh, JSON.parse(@store.items.values.first)["refresh_token"]
+  end
+
+  def test_refresh_is_single_flight
+    connection = connect
+    @now += 400
+    gate = Queue.new
+    calls = 0
+    @broker.override("POST /broker/token") do |request, _query|
+      calls += 1
+      gate.pop
+      @broker.send(:route_to, "POST /broker/token", request, nil)
+    end
+    threads = 3.times.map { Thread.new { connection.with_access { |access| access } } }
+    sleep 0.2
+    gate << :go
+    tokens = threads.map(&:value)
+    assert_equal 1, calls
+    assert_equal 1, tokens.uniq.length
+    assert_equal @broker.live.first.access, tokens.first
+  end
+
+  def test_a_refused_refresh_stops_and_never_sends_the_old_credential_again
+    connection = connect
+    @now += 400
+    @broker.override("POST /broker/token") do |_request, _query|
+      FakeService.json(401, { "code" => "auth.revoked", "correlation_id" => "c", "message" => "m" })
+    end
+    error = assert_raises(PhComposerElements::NativeApi::ServiceRefusal) { connection.with_access { nil } }
+    assert_equal "auth.revoked", error.code
+    assert_equal "reauthorization_required", connection.status["state"]
+    assert_empty @store.items
+    refreshes = refresh_count
+    assert_raises(PhComposerElements::Refusal) { connection.with_access { nil } }
+    assert_equal refreshes, refresh_count
+  end
+
+  def test_a_lost_refresh_answer_spends_the_credential
+    connection = connect
+    @now += 400
+    @broker.override("POST /broker/token") do |request, _query|
+      @broker.send(:route_to, "POST /broker/token", request, nil)
+      [:close, {}, ""]
+    end
+    assert_raises(PhComposerElements::Http::Lost) { connection.with_access { nil } }
+    assert_equal "reauthorization_required", connection.status["state"]
+    assert_empty @store.items
+    refreshes = refresh_count
+    assert_raises(PhComposerElements::Refusal) { connection.with_access { nil } }
+    assert_equal refreshes, refresh_count
+
+    connection.disconnect
+    drive { @broker.families.first.revoked }
+    assert @broker.families.first.revoked, "disconnect revokes the abandoned connection"
+  end
+
+  def test_a_refresh_the_service_did_not_act_on_keeps_the_credential
+    connection = connect
+    stored = @store.items.dup
+    @now += 400
+    @broker.override("POST /broker/token") do |_request, _query|
+      FakeService.json(503, { "code" => "auth.provider_unavailable", "correlation_id" => "c", "message" => "m" })
+    end
+    assert_raises(PhComposerElements::NativeApi::ServiceRefusal) { connection.with_access { nil } }
+    assert_equal "unavailable", connection.status["state"]
+    assert_equal stored, @store.items
+
+    @broker.override("POST /broker/token") { |request, _query| pass_through(request) }
+    @now += PhComposerElements::Connection::BACKOFF
+    connection.with_access { nil }
+    assert_equal "connected", connection.status["state"]
+  end
+
+  def test_an_unreachable_service_is_unavailable_and_keeps_the_credential
+    connection = connect
+    stored = @store.items.dup
+    @broker.close
+    @now += 400
+    assert_raises(PhComposerElements::Http::Unsent) { connection.with_access { nil } }
+    assert_equal "unavailable", connection.status["state"]
+    assert_equal "library.offline", connection.diagnostic
+    assert_equal stored, @store.items
+  end
+
+  def test_an_invalid_access_credential_is_refreshed_once_and_retried
+    connection = connect
+    attempts = 0
+    connection.with_access do |access|
+      attempts += 1
+      raise PhComposerElements::NativeApi::ServiceRefusal.new("auth.invalid_token", 401) if attempts == 1
+
+      assert_equal @broker.live.first.access, access
+    end
+    assert_equal 2, attempts
+    assert_equal 2, @broker.live.first.generation
+  end
+
+  def test_disconnect_erases_locally_and_revokes_at_the_service
+    connection = connect
+    refresh = @broker.live.first.refresh
+    connection.disconnect
+    assert_equal "disconnected", connection.status["state"]
+    assert_empty @store.items
+    assert_nil @settings.read("connection_id")
+    drive { @broker.revoked_tokens.any? }
+    assert_equal [refresh], @broker.revoked_tokens
+    assert_empty @broker.live
+  end
+
+  def test_disconnect_without_a_network_still_erases_everything
+    connection = connect
+    @broker.close
+    connection.disconnect
+    pump(0.5)
+    assert_equal "disconnected", connection.status["state"]
+    assert_empty @store.items
+    assert_nil @settings.read("connection_id")
+  end
+
+  def test_reconnecting_replaces_and_revokes_the_previous_connection
+    connection = connect
+    old = @broker.live.first
+    connect(:connection => connection)
+    drive { old.revoked }
+    refute_equal old.connection_id, connection.status["connection_id"]
+    assert_equal [[PROVIDER, @broker.live.first.connection_id]], @store.items.keys
+  end
+
+  def test_a_cancelled_re_sign_in_keeps_the_connection_already_held
+    connection = connect
+    held = connection.status
+    stored = @store.items.dup
+    connect(:error => "access_denied", :connection => connection)
+    assert_equal held, connection.status
+    assert_equal stored, @store.items
+    assert_equal held["connection_id"], @settings.read("connection_id")
+    @now += 400
+    connection.with_access { nil }
+    assert_equal 2, @broker.live.first.generation
+  end
+
+  def test_disconnect_during_a_refresh_revokes_the_credential_in_flight
+    connection = connect
+    family = @broker.live.first
+    @now += 400
+    gate = Queue.new
+    @broker.override("POST /broker/token") do |_request, _query|
+      gate.pop
+      token_refusal(503, "auth.provider_unavailable")
+    end
+    reading = Thread.new { connection.with_access { nil } }
+    reading.report_on_exception = false
+    drive { connection.instance_variable_get(:@refreshing) }
+    connection.disconnect
+    gate << :go
+    assert_raises(PhComposerElements::NativeApi::ServiceRefusal) { value_within(reading) }
+    drive { family.revoked }
+    assert_equal "disconnected", connection.status["state"]
+    assert_empty @store.items
+  end
+
+  def test_a_late_refresh_failure_does_not_touch_the_connection_that_replaced_it
+    connection = connect
+    @now += 400
+    gate = Queue.new
+    @broker.override("POST /broker/token") do |request, _query|
+      next pass_through(request) unless request.json["grant_type"] == "refresh_token" && gate.empty?
+
+      gate.pop
+      token_refusal(401, "auth.revoked")
+    end
+    reading = Thread.new { connection.with_access { nil } }
+    reading.report_on_exception = false
+    drive { connection.instance_variable_get(:@refreshing) }
+    @broker.override("POST /broker/token") do |request, _query|
+      next pass_through(request) unless request.json["grant_type"] == "refresh_token"
+
+      gate.pop
+      token_refusal(401, "auth.revoked")
+    end
+    connect(:connection => connection)
+    replacement = connection.status
+    assert_equal "connected", replacement["state"]
+    gate << :go
+    assert_raises(PhComposerElements::NativeApi::ServiceRefusal) { value_within(reading) }
+    pump(0.2)
+    assert_equal replacement, connection.status
+    assert_equal [[PROVIDER, replacement["connection_id"]]], @store.items.keys
+  end
+
+  def test_a_retryable_refresh_failure_backs_off_before_trying_again
+    connection = connect
+    @now += 400
+    @broker.override("POST /broker/token") { |_request, _query| token_refusal(429, "broker.rate_limited") }
+    assert_raises(PhComposerElements::NativeApi::ServiceRefusal) { connection.with_access { nil } }
+    sent = refresh_count
+    error = assert_raises(PhComposerElements::Refusal) { connection.with_access { nil } }
+    assert_equal "broker.rate_limited", error.code
+    assert_equal sent, refresh_count
+    @broker.override("POST /broker/token") { |request, _query| pass_through(request) }
+    @now += 20
+    connection.with_access { nil }
+    assert_equal "connected", connection.status["state"]
+  end
+
+  def test_a_rate_limited_sign_in_is_unavailable
+    @broker.override("POST /broker/transactions") { |_request, _query| token_refusal(429, "broker.rate_limited") }
+    connection = build
+    connection.connect
+    drive { connection.status["state"] != "authorizing" }
+    assert_equal ["unavailable", "library.rate_limited"], [connection.status["state"], connection.diagnostic]
+  end
+
+  def test_the_sketchup_api_and_changed_are_only_called_on_the_main_thread
+    connection = connect
+    reader = PhComposerElements::Reader.new(connection, api)
+    reading = Thread.new { reader.load(%w[materials]) }
+    value_within(reading)
+    @now += 400
+    value_within(Thread.new { connection.with_access { nil } })
+    connect(:connection => connection)
+    connection.disconnect
+    pump(0.3)
+    assert_empty SketchupThreads.off_main
+    assert(@changed_threads.all? { |thread| thread == Thread.main })
+  end
+
+  def test_disconnect_drops_the_loaded_snapshot
+    connection = connect
+    reader = PhComposerElements::Reader.new(connection, api)
+    reader.load(%w[materials])
+    connection.disconnect
+    assert_nil reader.last
+  end
+
+  def test_a_restart_finds_the_connection_by_its_public_id
+    connect
+    restarted = build
+    assert_equal "connected", restarted.status["state"]
+    @now += 400
+    restarted.with_access { nil }
+    assert_equal 2, @broker.live.first.generation
+  end
+
+  def test_a_known_connection_without_a_credential_needs_a_new_sign_in
+    @settings.write("connection_id", "00000000-0000-4000-8000-0000000000cc")
+    assert_equal "reauthorization_required", build.status["state"]
+  end
+
+  def test_every_service_refusal_maps_to_a_composer_state
+    expected = {
+      "auth.native_required" => "reauthorization_required", "auth.invalid_token" => "reauthorization_required",
+      "auth.token_kind" => "reauthorization_required", "auth.revoked" => "reauthorization_required",
+      "auth.mfa_required" => "reauthorization_required", "auth.provider_unavailable" => "unavailable",
+      "library.paused" => "unavailable", "library.gone" => "unavailable", "library.not_found" => "unavailable",
+      "library.snapshot_superseded" => "stale", "library.snapshot_invalid" => "stale",
+      "library.cursor_invalid" => "stale", "library.selection_invalid" => "stale", "library.limit" => "unavailable",
+      "broker.transaction_expired" => "disconnected", "broker.callback_invalid" => "disconnected",
+      "broker.client_invalid" => "disconnected", "broker.pkce_invalid" => "disconnected",
+      "broker.code_invalid" => "disconnected", "broker.rate_limited" => "unavailable"
+    }
+    expected.each do |code, state|
+      outcome = PhComposerElements::Refusals.outcome(code)
+      if state == "stale"
+        assert_equal ["stale", nil], [outcome.load, outcome.connection], code
+      elsif %w[library.not_found library.limit].include?(code)
+        assert_equal ["unavailable", nil], [outcome.load, outcome.connection], "#{code} leaves the connection as is"
+      else
+        assert_equal state, outcome.connection, code
+        refute_equal "stale", outcome.load, code
+      end
+      assert_match(/\Alibrary\.[a-z0-9_.]+\z/, outcome.diagnostic, code)
+    end
+    assert_equal "library.paused", PhComposerElements::Refusals.outcome("library.paused").diagnostic
+    assert_equal "library.gone", PhComposerElements::Refusals.outcome("library.gone").diagnostic
+    assert_equal "unavailable", PhComposerElements::Refusals.outcome("http.502").load
+  end
+
+  def test_a_complete_load_pages_every_kind_and_reuses_the_snapshot_while_unchanged
+    connection = connect
+    reader = PhComposerElements::Reader.new(connection, api)
+    snapshot = reader.load(%w[materials frames glazings])
+    assert_equal [3, 0, 1], %w[materials frames glazings].map { |kind| snapshot["rows"][kind].length }
+    row = snapshot["rows"]["materials"].first
+    assert_equal %w[library_id library_name record_id wire_schema_version snapshot], row.keys
+    assert_equal "Synthetic Library", row["library_name"]
+    assert_equal 1, snapshot["source_revisions"]["materials/#{FakeBroker::LIBRARY}/#{row['record_id']}"]
+    assert_equal({ "id" => FakeBroker::SNAPSHOT, "library_revision" => 3, "projection_schema_version" => 1 },
+                 snapshot["snapshot"])
+    pages = @broker.requests.count { |request| request.path.include?("/snapshots/") }
+    assert_equal 4, pages
+
+    assert_same snapshot, reader.load(%w[materials])
+    later = @broker.requests
+    assert(later.any? { |request| request.headers["if-none-match"] })
+    assert(later.none? { |request| request.path.include?("/snapshots/") })
+  end
+
+  def test_rows_of_an_unlabeled_library_name_the_firm
+    connection = connect
+    @broker.override("GET /me") do |request, _query|
+      status, headers, body = @broker.send(:authorized, request) { |family| @broker.send(:me, family) }
+      body["library"]["label"] = "" if body.is_a?(Hash)
+      [status, headers, body]
+    end
+    snapshot = PhComposerElements::Reader.new(connection, api).load(%w[glazings])
+    assert_equal "Synthetic Firm", snapshot["rows"]["glazings"].first["library_name"]
+  end
+
+  def test_an_interrupted_load_keeps_the_last_complete_snapshot
+    connection = connect
+    reader = PhComposerElements::Reader.new(connection, api)
+    first = reader.load(%w[glazings])
+    @broker.rows["materials"] << @broker.send(:row, 4)
+    @broker.override(%r{\AGET /libraries/.+/snapshots/.+/materials\z}) do |_request, query|
+      next @broker.send(:page, "materials", query) unless query.include?("cu.k.2")
+
+      FakeService.json(409, { "code" => "library.snapshot_superseded", "correlation_id" => "c", "message" => "m" })
+    end
+    error = assert_raises(PhComposerElements::NativeApi::ServiceRefusal) { reader.load(%w[materials]) }
+    assert_equal "stale", PhComposerElements::Refusals.outcome(error.code).load
+    assert_same first, reader.last
+    assert_equal "connected", connection.status["state"]
+  end
+
+  def test_a_short_or_duplicated_kind_is_refused_whole
+    connection = connect
+    reader = PhComposerElements::Reader.new(connection, api)
+    @broker.override(%r{\AGET /libraries/.+/manifest\z}) do |request, _query|
+      status, headers, body = @broker.send(:manifest, request)
+      body["kinds"]["materials"]["count"] = 4
+      [status, headers, body]
+    end
+    error = assert_raises(PhComposerElements::Refusal) { reader.load(%w[materials]) }
+    assert_equal "library.snapshot_inconsistent", error.code
+    assert_nil reader.last
+  end
+
+  def test_a_paused_firm_makes_the_library_unavailable_not_empty
+    connection = connect
+    reader = PhComposerElements::Reader.new(connection, api)
+    @broker.fetch = "paused"
+    error = assert_raises(PhComposerElements::Refusal) { reader.load(%w[materials]) }
+    assert_equal "library.paused", error.code
+    assert_equal "unavailable", connection.status["state"]
+    assert_equal "library.paused", connection.diagnostic
+    assert_nil reader.last
+  end
+
+  def test_the_use_check_returns_the_services_decision_for_this_selection
+    connection = connect
+    reader = PhComposerElements::Reader.new(connection, api)
+    reader.load(%w[materials])
+    selections = [{ "kind" => "materials", "record_id" => @broker.send(:row, 1)["record_id"],
+                    "record_revision" => 1 }]
+    %w[allowed reload_required].each do |decision|
+      @broker.override(%r{\APOST /libraries/.+/use-check\z}) do |request, _query|
+        digest = PhComposerElements::NativeApi.use_check_digest(
+          :connection_id => connection.connection_id, :snapshot_id => request.json["snapshot_id"],
+          :selections => request.json["selections"]
+        )
+        FakeService.json(200, { "decision" => decision, "digest" => digest, "checked_at" => "2026-11-02T00:00:00Z",
+                                "valid_for_ms" => decision == "allowed" ? 5000 : 0 })
+      end
+      checked = reader.use_check(:snapshot_id => FakeBroker::SNAPSHOT, :operation_id => SecureRandom.uuid,
+                                 :selections => selections)
+      assert_equal decision, checked["decision"]
+    end
+    error = assert_raises(PhComposerElements::Refusal) do
+      reader.use_check(:snapshot_id => FakeBroker::LIBRARY, :operation_id => SecureRandom.uuid,
+                       :selections => selections)
+    end
+    assert_equal "connection.changed", error.code
+  end
+
+  def test_no_secret_reaches_any_surface_the_extension_writes
+    connection = connect
+    reader = PhComposerElements::Reader.new(connection, api)
+    snapshot = reader.load(%w[materials])
+    @now += 400
+    connection.with_access { nil }
+    errors = []
+    @broker.override("POST /broker/token") do |_request, _query|
+      FakeService.json(401, { "code" => "auth.revoked", "correlation_id" => "c", "message" => "m" })
+    end
+    @now += 400
+    begin
+      connection.with_access { nil }
+    rescue StandardError => error
+      errors << error
+    end
+    secrets = @broker.families.flat_map { |family| [family.access, family.refresh] } +
+              @broker.requests.select { |request| request.path.end_with?("/broker/token") }
+                     .flat_map { |request| request.json.values_at("code", "code_verifier", "refresh_token") }
+    secrets = secrets.compact.uniq
+    surfaces = [Sketchup.defaults_dump, UI.opened.inspect, @opened.inspect, connection.inspect,
+                connection.status.inspect, connection.diagnostic.to_s, reader.inspect, snapshot.inspect, api.inspect,
+                @settings.inspect] + errors.flat_map { |error| [error.message, error.inspect, error.full_message] }
+    secrets.each do |secret|
+      surfaces.each { |surface| refute_includes surface, secret }
+    end
+  end
+
+  private
+
+  def api
+    @api ||= PhComposerElements::NativeApi.new(@broker.config, PhComposerElements::Http.new(@broker.config))
+  end
+
+  def build
+    PhComposerElements::Connection.new(
+      :config => @broker.config, :api => api, :settings => @settings,
+      :credentials => PhComposerElements::Credentials.new(@store, PROVIDER),
+      :changed => lambda {
+        @changed_threads << Thread.current
+        @changes += 1
+      }, :clock => -> { @now },
+      :browser => ->(url) { @opened << url }
+    )
+  end
+
+  # Connects through the real Host: SketchUp's timers are run by `drive`, the browser's consent by
+  # the fake broker once the transaction exists.
+  def connect(error: nil, connection: build)
+    opened = @opened.length
+    changes = @changes
+    connection.connect
+    assert_equal "authorizing", connection.status["state"]
+    drive { consent_ready?(opened + 1) }
+    consent = Thread.new { @broker.consent(:error => error) }
+    drive { @changes > changes && connection.status["state"] != "authorizing" }
+    value_within(consent)
+    connection
+  end
+
+  def consent_ready?(count)
+    @opened.length >= count
+  end
+
+  def refresh_count
+    @broker.service.requests.size
+  end
+
+  def drive(seconds = 5)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+    until yield
+      flunk "no result within #{seconds} s" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+      UI.run_timers
+      sleep 0.01
+    end
+    UI.run_timers
+  end
+
+  # Runs SketchUp's timers for a while, for work whose end has no observable signal.
+  def pump(seconds)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+    while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+      UI.run_timers
+      sleep 0.01
+    end
+  end
+
+  def token_refusal(status, code)
+    FakeService.json(status, { "code" => code, "correlation_id" => "c", "message" => "m" })
+  end
+
+  def pass_through(request)
+    @broker.send(:route_to, "#{request.method} #{request.path.delete_prefix('/api/native/v1').split('?').first}",
+                 request, nil)
+  end
+end

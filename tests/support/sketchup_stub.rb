@@ -2,7 +2,27 @@
 
 # The small slice of the SketchUp API the connector touches: defaults, opening a URL in the
 # external browser and timers. Timers do not fire on their own; a test runs them with
-# `UI.run_timers`, which is how the main thread's polling is modelled.
+# `UI.run_timers`, which is how the main thread's polling is modelled. Every call records its
+# thread, because SketchUp's API may only be called on the main thread.
+module SketchupThreads
+  @calls = []
+
+  class << self
+    def record(name)
+      @calls << [name, Thread.current]
+    end
+
+    # The API calls made off the main thread.
+    def off_main
+      @calls.reject { |_name, thread| thread == Thread.main }.map(&:first)
+    end
+
+    def reset
+      @calls = []
+    end
+  end
+end
+
 module Sketchup
   @defaults = {}
   @extensions = []
@@ -11,10 +31,12 @@ module Sketchup
     attr_reader :extensions
 
     def read_default(section, key, default = nil)
+      SketchupThreads.record(:read_default)
       @defaults.fetch([section, key], default)
     end
 
     def write_default(section, key, value)
+      SketchupThreads.record(:write_default)
       @defaults[[section, key]] = value
       true
     end
@@ -25,12 +47,14 @@ module Sketchup
     end
 
     def version
+      SketchupThreads.record(:version)
       "26.0.0"
     end
 
     def reset_stub
       @defaults = {}
       @extensions = []
+      SketchupThreads.reset
     end
 
     # Every value written to defaults, for the tests that grep each surface for secrets.
@@ -59,17 +83,20 @@ module UI
     attr_reader :opened
 
     def openURL(url) # rubocop:disable Naming/MethodName
+      SketchupThreads.record(:openURL)
       @opened << url
       true
     end
 
     def start_timer(_seconds, repeat = false, &block)
+      SketchupThreads.record(:start_timer)
       @next_timer += 1
       @timers[@next_timer] = [repeat, block]
       @next_timer
     end
 
     def stop_timer(id)
+      SketchupThreads.record(:stop_timer)
       @timers.delete(id)
       nil
     end

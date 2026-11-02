@@ -1,0 +1,192 @@
+# frozen_string_literal: true
+
+require "securerandom"
+require_relative "fake_service"
+
+# The service side of the native routes, in memory, behind FakeService: transactions, a consent
+# step the test drives, S256 exchange, rotating refresh with reuse revocation, revoke, and the
+# Library reads over a synthetic snapshot. It follows the published shapes and codes; a test
+# overrides any route with `override`.
+class FakeBroker
+  LIBRARY = "00000000-0000-4000-8000-00000000000a"
+  SNAPSHOT = "00000000-0000-4000-8000-000000000051"
+  Family = Struct.new(:connection_id, :generation, :access, :refresh, :revoked, keyword_init: true)
+
+  attr_reader :service, :families, :revoked_tokens
+  attr_accessor :fetch, :rows
+
+  def initialize
+    @mutex = Mutex.new
+    @transactions = {}
+    @codes = {}
+    @families = []
+    @consumed = {}
+    @revoked_tokens = []
+    @overrides = {}
+    @fetch = "available"
+    @rows = { "materials" => (1..3).map { |n| row(n) }, "frames" => [], "glazings" => [row(9)] }
+    @service = FakeService.new { |request| answer(request) }
+  end
+
+  def config
+    service.config
+  end
+
+  def issuer
+    "#{service.origin}/api/native/v1/broker"
+  end
+
+  def close
+    service.close
+  end
+
+  # `path` is the route without the native prefix and query, e.g. "POST /broker/token".
+  def override(route, &block)
+    @overrides[route] = block
+  end
+
+  # The browser's part: consent on the last transaction, then the redirect to the loopback.
+  def consent(error: nil, code: nil)
+    transaction = @mutex.synchronize { @transactions.values.last }
+    code ||= "ac.#{SecureRandom.hex(16)}"
+    @mutex.synchronize { @codes[code] = transaction } unless error
+    values = { "state" => transaction["state"], "iss" => issuer }
+    values = values.merge(error ? { "error" => error } : { "code" => code })
+    uri = URI("#{transaction['redirect_uri']}?#{URI.encode_www_form(values)}")
+    Net::HTTP.start(uri.host, uri.port) { |http| http.get(uri.request_uri) }.code
+  end
+
+  def live
+    @mutex.synchronize { @families.reject(&:revoked) }
+  end
+
+  def requests
+    service.recorded
+  end
+
+  private
+
+  def answer(request)
+    path, query = request.path.delete_prefix("/api/native/v1").split("?", 2)
+    route = "#{request.method} #{path}"
+    override = @overrides.find { |pattern, _| pattern.is_a?(Regexp) ? pattern.match?(route) : pattern == route }
+    return override[1].call(request, query) if override
+
+    @mutex.synchronize { route_to(route, request, query) }
+  end
+
+  def route_to(route, request, query)
+    case route
+    when "POST /broker/transactions" then transaction(request.json)
+    when "POST /broker/token" then token(request.json)
+    when "POST /broker/revoke" then revoke(request.json["token"])
+    when "GET /me" then authorized(request) { |family| me(family) }
+    when %r{\AGET /libraries/#{LIBRARY}/manifest\z} then authorized(request) { manifest(request) }
+    when %r{\AGET /libraries/#{LIBRARY}/snapshots/#{SNAPSHOT}/(\w+)\z}
+      kind = Regexp.last_match(1)
+      authorized(request) { page(kind, query) }
+    else FakeService.json(404, error("library.not_found"))
+    end
+  end
+
+  def error(code)
+    { "code" => code, "correlation_id" => "synthetic", "message" => "synthetic refusal" }
+  end
+
+  def transaction(body)
+    handle = "lh.#{SecureRandom.hex(8)}"
+    @transactions[handle] = body
+    FakeService.json(201, { "launch_path" => "/connect/#{handle}", "pairing_display" => "ABCD-EF23",
+                            "expires_at" => "2026-11-02T00:02:00Z" })
+  end
+
+  def token(body)
+    return FakeService.json(400, error("broker.client_invalid")) unless body["client_id"] == "ph-composer-elements"
+
+    case body["grant_type"]
+    when "authorization_code"
+      transaction = @codes.delete(body["code"])
+      return FakeService.json(400, error("broker.code_invalid")) unless transaction
+
+      challenge = PhComposerElements::Pkce.challenge(body["code_verifier"].to_s)
+      unless challenge == transaction["code_challenge"] && body["redirect_uri"] == transaction["redirect_uri"]
+        return FakeService.json(400, error("broker.pkce_invalid"))
+      end
+
+      family = Family.new(:connection_id => SecureRandom.uuid, :generation => 0, :revoked => false)
+      @families << family
+      issue(family)
+    when "refresh_token"
+      family = @families.find { |candidate| candidate.refresh == body["refresh_token"] }
+      reused = @consumed[body["refresh_token"]]
+      if reused
+        reused.revoked = true
+        return FakeService.json(401, error("auth.revoked"))
+      end
+      return FakeService.json(401, error("auth.invalid_token")) unless family
+      return FakeService.json(401, error("auth.revoked")) if family.revoked
+
+      @consumed[family.refresh] = family
+      issue(family)
+    end
+  end
+
+  def issue(family)
+    family.generation += 1
+    family.access = "at.#{SecureRandom.hex(16)}"
+    family.refresh = "rt.#{SecureRandom.hex(16)}"
+    FakeService.json(200, { "access_token" => family.access, "refresh_token" => family.refresh,
+                            "token_type" => "Bearer", "expires_in" => 300, "connection_id" => family.connection_id,
+                            "library_id" => LIBRARY, "iss" => issuer })
+  end
+
+  def revoke(token)
+    @revoked_tokens << token
+    family = @families.find { |candidate| [candidate.access, candidate.refresh].include?(token) } ||
+             @consumed[token]
+    family.revoked = true if family
+    FakeService.json(200, {})
+  end
+
+  def authorized(request)
+    bearer = request.headers["authorization"].to_s.delete_prefix("Bearer ")
+    family = @families.find { |candidate| candidate.access == bearer }
+    return FakeService.json(401, error("auth.invalid_token")) unless family
+    return FakeService.json(401, error("auth.revoked")) if family.revoked
+    return FakeService.json(403, error("library.paused")) if @fetch == "paused" && !request.path.end_with?("/me")
+
+    yield family
+  end
+
+  def me(family)
+    FakeService.json(200, { "connection_id" => family.connection_id, "user_display" => "Bob Reader",
+                            "organization" => { "id" => SecureRandom.uuid, "name" => "Synthetic Firm" },
+                            "library" => { "id" => LIBRARY, "label" => "Synthetic Library",
+                                           "kinds" => %w[materials frames glazings] }, "fetch" => @fetch })
+  end
+
+  def manifest(request)
+    etag = %("#{SNAPSHOT}-#{@rows.values.flatten.length}")
+    return [304, { "ETag" => etag }, ""] if request.headers["if-none-match"] == etag
+
+    kinds = @rows.to_h { |kind, rows| [kind, { "wire_schema_version" => 1, "count" => rows.length, "bytes" => 1 }] }
+    FakeService.json(200, { "api_schema_version" => 1, "projection_schema_version" => 1, "snapshot_id" => SNAPSHOT,
+                            "library_revision" => 3, "created_at" => "2026-11-02T00:00:00Z", "kinds" => kinds,
+                            "excluded" => {}, "omitted_fields" => {} }, "ETag" => etag)
+  end
+
+  # Two rows a page, cursors naming the offset.
+  def page(kind, query)
+    values = URI.decode_www_form(query.to_s).to_h
+    offset = values["cursor"].to_s.empty? ? 0 : values["cursor"].delete_prefix("cu.k.").to_i
+    rows = @rows.fetch(kind)
+    following = offset + 2 < rows.length ? "cu.k.#{offset + 2}" : nil
+    FakeService.json(200, { "snapshot_id" => SNAPSHOT, "kind" => kind, "wire_schema_version" => 1,
+                            "rows" => rows[offset, 2] || [], "next_cursor" => following })
+  end
+
+  def row(number)
+    id = format("00000000-0000-4000-8000-%012d", number)
+    { "record_id" => id, "record_revision" => number, "wire" => { "id" => id, "name" => "Synthetic #{number}" } }
+  end
+end

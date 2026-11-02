@@ -13,7 +13,9 @@ files = [File.join(ROOT, "ph_composer_elements.rb")] + Dir[File.join(ROOT, "ph_c
 files.sort.each do |path|
   relative = path.delete_prefix("#{ROOT}/")
   File.readlines(path).each_with_index do |line, index|
-    code = line.sub(/#.*\z/, "")
+    next if line.lstrip.start_with?("#")
+
+    code = line
     offences << "#{relative}:#{index + 1}" if PATTERN.match?(code)
     offences << "#{relative}:#{index + 1}" if code.match?(/\bwarn\b/) && !WARN_ALLOWED.include?(relative)
   end

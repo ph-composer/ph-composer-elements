@@ -26,6 +26,7 @@ module PhComposerElements
       @connection = connection
       @api = api
       @last = nil
+      @generation = 0
       @mutex = Mutex.new
       connection.on_forget { clear }
     end
@@ -40,12 +41,17 @@ module PhComposerElements
       @mutex.synchronize { @last }
     end
 
+    # Drops the snapshot; a load or use-check in progress then finishes as `connection.changed`.
     def clear
-      @mutex.synchronize { @last = nil }
+      @mutex.synchronize do
+        @generation += 1
+        @last = nil
+      end
     end
 
     def load(kinds)
       kinds = Array(kinds)
+      generation = @mutex.synchronize { @generation }
       refuse("library.kind_unavailable", nil) unless kinds.all? { |kind| NativeApi::KINDS.include?(kind) }
       me = @connection.with_access do |access, library, connection|
         found = @api.me(access)
@@ -63,13 +69,13 @@ module PhComposerElements
       previous = nil unless previous && previous["connection_id"] == pin[0]
       manifest = on(pin) { |access, library| @api.manifest(access, library, :etag => previous && previous["etag"]) }
       if manifest == :unchanged && kinds.all? { |kind| previous["rows"].key?(kind) }
+        publish(previous, generation, pin)
         @connection.recovered(pin[0], :label => me["organization_name"])
         return previous
       end
 
       manifest = on(pin) { |access, library| @api.manifest(access, library) } if manifest == :unchanged
-      snapshot = build(manifest, kinds, me, pin)
-      @mutex.synchronize { @last = snapshot }
+      snapshot = publish(build(manifest, kinds, me, pin), generation, pin)
       @connection.recovered(pin[0], :label => me["organization_name"])
       snapshot
     rescue NativeApi::ServiceRefusal => error
@@ -79,16 +85,31 @@ module PhComposerElements
 
     # The use-check for a selection from the last loaded snapshot; returns the service's decision.
     def use_check(snapshot_id:, operation_id:, selections:)
-      snapshot = last
+      snapshot, generation = @mutex.synchronize { [@last, @generation] }
       refuse("connection.changed", nil) unless snapshot && snapshot["snapshot"]["id"] == snapshot_id
 
-      on([snapshot["connection_id"], snapshot["library_id"]]) do |access, library, connection|
+      pin = [snapshot["connection_id"], snapshot["library_id"]]
+      checked = on(pin) do |access, library, connection|
         @api.use_check(access, library, :connection_id => connection, :snapshot_id => snapshot_id,
                                         :operation_id => operation_id, :selections => selections)
       end
+      current = @mutex.synchronize { @generation == generation }
+      refuse("connection.changed", pin[0]) unless current
+      checked
     end
 
     private
+
+    # Keeps `snapshot` as the last one unless the reader was cleared since the load began (a
+    # disconnect or a new connection while its last request was in flight).
+    def publish(snapshot, generation, pin)
+      current = @mutex.synchronize do
+        @last = snapshot if @generation == generation
+        @generation == generation
+      end
+      refuse("connection.changed", pin[0]) unless current
+      snapshot
+    end
 
     # A request on the pinned connection and Library, or `connection.changed`.
     def on(pin)

@@ -57,6 +57,7 @@ module PhComposerElements
       @waiting = nil
       @retry_at = nil
       @backoff_code = nil
+      @epoch = 0
       clear_memory
       @mutex.synchronize { restore }
     end
@@ -190,7 +191,10 @@ module PhComposerElements
 
     private
 
+    # Every change of the credentials in use starts a new epoch; a refresh begun in an older epoch
+    # is not applied.
     def clear_memory
+      @epoch += 1
       @access_token = nil
       @access_expires = nil
       @refresh_token = nil
@@ -259,7 +263,8 @@ module PhComposerElements
       adopt(attempt, tokens)
       organization = begin
         @api.me(tokens.access_token)["organization_name"]
-      rescue Refusal
+      rescue NativeApi::ServiceRefusal, Http::Unsent, Http::Lost => error
+        report(error.code, tokens.connection_id)
         nil
       end
       recovered(tokens.connection_id, :label => organization) if organization
@@ -377,29 +382,29 @@ module PhComposerElements
         @in_flight = @refresh_token
         @refresh_token = nil
         @access_token = nil
-        [@in_flight, @connection_id, @library_id]
+        [@in_flight, @connection_id, @library_id, @epoch]
       end
       refresh(*spent)
     end
 
-    def refresh(token, connection_id, library_id)
+    def refresh(token, connection_id, library_id, epoch)
       tokens = begin
         @api.refresh(token)
       rescue Http::Unsent, NativeApi::ServiceRefusal => error
         retryable = error.is_a?(Http::Unsent) || RETRYABLE.include?(error.code)
         retry_after = error.respond_to?(:retry_after) ? error.retry_after : nil
-        settle(connection_id) do
+        settle(epoch) do
           retryable ? put_back(token, error.code, retry_after) : drop_credentials(token)
         end
         raise
       rescue StandardError
-        settle(connection_id) { drop_credentials(token) }
+        settle(epoch) { drop_credentials(token) }
         raise
       end
       refused = nil
-      settle(connection_id, :always => true) do
-        refused = adopt_refresh(tokens, connection_id, library_id)
-        drop_credentials(tokens.refresh_token) if refused && @connection_id == connection_id
+      settle(epoch, :always => true) do
+        refused = adopt_refresh(tokens, connection_id, library_id, epoch)
+        drop_credentials(tokens.refresh_token) if refused && @epoch == epoch
       end
       if refused
         revoke(tokens.refresh_token)
@@ -408,11 +413,13 @@ module PhComposerElements
       [tokens.access_token, library_id, connection_id]
     end
 
-    # Under the lock, so a disconnect cannot interleave with the store write: nil when the new pair
-    # is stored and current, else the refusal code.
-    def adopt_refresh(tokens, connection_id, library_id)
-      same = tokens.connection_id == connection_id && tokens.library_id == library_id
-      return "connection.reauthorization_required" unless same && @connection_id == connection_id
+    # Under the lock, so a disconnect or a refused credential cannot interleave with the store write:
+    # nil when the new pair is stored and current, else the refusal code. A refresh begun in an
+    # older epoch is refused even when the connection ID is unchanged.
+    def adopt_refresh(tokens, connection_id, library_id, epoch)
+      return "connection.reauthorization_required" unless @epoch == epoch && @connection_id == connection_id
+      return "connection.reauthorization_required" unless [tokens.connection_id, tokens.library_id] ==
+                                                          [connection_id, library_id]
 
       begin
         @credentials.write(connection_id, :refresh_token => tokens.refresh_token, :library_id => library_id)
@@ -428,14 +435,14 @@ module PhComposerElements
       nil
     end
 
-    # Ends the single flight: applies the outcome (only while `connection_id` is still the held
-    # connection, unless `always`) and wakes every waiter, whatever the block raises.
-    def settle(connection_id, always: false)
+    # Ends the single flight: applies the outcome (only while `epoch` is still current, unless
+    # `always`) and wakes every waiter, whatever the block raises.
+    def settle(epoch, always: false)
       changed = false
       dropped = false
       @mutex.synchronize do
         begin
-          if always || @connection_id == connection_id
+          if always || @epoch == epoch
             before = @state
             yield
             changed = before != @state
@@ -460,11 +467,17 @@ module PhComposerElements
       transition("unavailable", Refusals.outcome(code).diagnostic) if @state == "connected"
     end
 
-    # Under the lock. The stored refresh credential is spent or refused; the public connection ID
-    # stays, so a restart still shows that a new sign-in is needed. The last credential stays in
-    # memory only, so a later disconnect can still revoke the connection at the service.
+    # Under the lock. The stored refresh credential is spent or refused: the item becomes a marker
+    # with no credential, so a restart shows that a new sign-in is needed and never sends it again.
+    # If the store refuses both the marker and the erasure, the public connection ID is cleared
+    # instead, so a restart cannot find the item. The last credential stays in memory only, so a
+    # later disconnect can still revoke the connection at the service.
     def drop_credentials(revocable = nil)
-      @credentials.delete(@connection_id) if @connection_id
+      @epoch += 1
+      if @connection_id && !@credentials.spend(@connection_id)
+        orphan = @connection_id
+        @host.defer { @settings.write("connection_id", nil) if @settings.read("connection_id") == orphan }
+      end
       @revocable = revocable || @refresh_token || @in_flight || @revocable
       @access_token = nil
       @refresh_token = nil

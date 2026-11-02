@@ -135,7 +135,7 @@ class ConnectionTest < ConnectorTest
     error = assert_raises(PhComposerElements::NativeApi::ServiceRefusal) { connection.with_access { nil } }
     assert_equal "auth.revoked", error.code
     assert_equal "reauthorization_required", connection.status["state"]
-    assert_empty @store.items
+    assert_no_credential_stored
     refreshes = refresh_count
     assert_raises(PhComposerElements::Refusal) { connection.with_access { nil } }
     assert_equal refreshes, refresh_count
@@ -150,7 +150,8 @@ class ConnectionTest < ConnectorTest
     end
     assert_raises(PhComposerElements::Http::Lost) { connection.with_access { nil } }
     assert_equal "reauthorization_required", connection.status["state"]
-    assert_empty @store.items
+    assert_no_credential_stored
+    assert_equal "reauthorization_required", build.status["state"], "a restart needs a new sign-in too"
     refreshes = refresh_count
     assert_raises(PhComposerElements::Refusal) { connection.with_access { nil } }
     assert_equal refreshes, refresh_count
@@ -348,6 +349,72 @@ class ConnectionTest < ConnectorTest
     assert_equal 2, @broker.live.first.generation
   end
 
+  def test_a_spent_credential_the_store_cannot_mark_or_erase_is_not_found_after_a_restart
+    connection = connect
+    @now += 400
+    @broker.override("POST /broker/token") { |_request, _query| token_refusal(401, "auth.revoked") }
+    def @store.write(*)
+      raise "keychain said no"
+    end
+
+    def @store.delete(*)
+      raise "keychain said no"
+    end
+    assert_raises(PhComposerElements::NativeApi::ServiceRefusal) { connection.with_access { nil } }
+    drive { @settings.read("connection_id").nil? }
+    assert_equal "disconnected", build.status["state"]
+  end
+
+  def test_a_refresh_begun_before_a_refused_credential_is_not_applied
+    connection = connect
+    @now += 400
+    gate = Queue.new
+    @broker.override("POST /broker/token") do |request, _query|
+      gate.pop
+      pass_through(request)
+    end
+    reading = Thread.new { connection.with_access { nil } }
+    reading.report_on_exception = false
+    drive { connection.instance_variable_get(:@refreshing) }
+    connection.report("auth.revoked", connection.connection_id)
+    gate << :go
+    assert_raises(PhComposerElements::Refusal) { value_within(reading) }
+    assert_equal "reauthorization_required", connection.status["state"]
+    assert_no_credential_stored
+    drive { @broker.live.empty? }
+  end
+
+  def test_a_refusal_of_the_first_read_after_the_exchange_is_applied
+    @broker.override("GET /me") { |_request, _query| token_refusal(403, "auth.mfa_required") }
+    connection = connect
+    drive { connection.status["state"] == "reauthorization_required" }
+    assert_no_credential_stored
+  end
+
+  def test_a_load_finished_after_a_disconnect_is_not_kept
+    connection = connect
+    reader = PhComposerElements::Reader.new(connection, api)
+    gate = Queue.new
+    @broker.override(%r{\AGET /libraries/.+/snapshots/.+/glazings\z}) do |_request, query|
+      gate.pop
+      @broker.send(:page, "glazings", query)
+    end
+    loading = Thread.new { reader.load(%w[glazings]) }
+    loading.report_on_exception = false
+    drive { @broker.service.requests.size.positive? && gate.num_waiting.positive? }
+    connection.disconnect
+    gate << :go
+    error = assert_raises(PhComposerElements::Refusal) { value_within(loading) }
+    assert_equal "connection.changed", error.code
+    assert_nil reader.last
+  end
+
+  def test_a_missing_library_makes_the_connection_unavailable
+    connection = connect
+    connection.report("library.not_found", connection.connection_id)
+    assert_equal ["unavailable", "library.not_found"], [connection.status["state"], connection.diagnostic]
+  end
+
   def test_a_known_connection_without_a_credential_needs_a_new_sign_in
     @settings.write("connection_id", "00000000-0000-4000-8000-0000000000cc")
     assert_equal "reauthorization_required", build.status["state"]
@@ -369,8 +436,6 @@ class ConnectionTest < ConnectorTest
       outcome = PhComposerElements::Refusals.outcome(code)
       if state == "stale"
         assert_equal ["stale", nil], [outcome.load, outcome.connection], code
-      elsif %w[library.not_found library.limit].include?(code)
-        assert_equal ["unavailable", nil], [outcome.load, outcome.connection], "#{code} leaves the connection as is"
       else
         assert_equal state, outcome.connection, code
         refute_equal "stale", outcome.load, code
@@ -565,6 +630,11 @@ class ConnectionTest < ConnectorTest
       UI.run_timers
       sleep 0.01
     end
+  end
+
+  # Nothing in the store can be sent: at most the no-credential marker of a refused connection.
+  def assert_no_credential_stored
+    @store.items.each_value { |value| assert_equal({ "v" => 1, "spent" => true }, JSON.parse(value)) }
   end
 
   def token_refusal(status, code)

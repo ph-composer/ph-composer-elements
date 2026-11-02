@@ -72,6 +72,11 @@ make ci     # syntax, rubocop (after `bundle install`), the console-output check
 make test   # tests only; needs no bundler
 ```
 
+`make integration` runs the connector's whole flow headlessly against a local PH-Elements stack
+(the API and the web dev server), confirming the consent through the browser routes with a
+synthetic persona's dev session. See `tests/integration/local_stack.rb` for the setup. It is not
+part of `make ci` and does not replace a SketchUp host check.
+
 CI runs `make ci` on Ruby 2.7.2 (SketchUp 2023, the floor) and 3.2.2. The extension uses the
 Ruby standard library and SketchUp's API only; rubocop is the one developer dependency. Tests
 use synthetic data only.

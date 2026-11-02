@@ -109,19 +109,33 @@ module PhComposerElements
       rescue *UNSENT_ERRORS
         raise Unsent.new("network.unsent", "PH-Elements could not be reached."), :cause => nil
       end
+      # The whole exchange, headers included, has `total` seconds: a watchdog closes the socket
+      # at the deadline, which ends any read in progress, and a late answer is not trusted.
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @total
+      watchdog = Thread.new do
+        sleep @total
+        close(http)
+      end
+      watchdog.report_on_exception = false
       begin
-        exchange(http, request, max_bytes)
+        response = exchange(http, request, max_bytes)
+        lost! if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        response
       rescue Lost
         raise
       rescue *LOST_ERRORS
         raise Lost.new("network.lost", "The PH-Elements answer did not arrive."), :cause => nil
       ensure
-        begin
-          http.finish if http.started?
-        rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
-          nil
-        end
+        watchdog.kill
+        watchdog.join
+        close(http)
       end
+    end
+
+    def close(http)
+      http.finish if http.started?
+    rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+      nil
     end
 
     def connection(uri)
@@ -148,7 +162,6 @@ module PhComposerElements
       status = nil
       etag = retry_after = content_type = nil
       body = +""
-      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @total
       http.request(request) do |response|
         status = response.code.to_i
         etag = header(response, "ETag", 256)
@@ -158,7 +171,6 @@ module PhComposerElements
         lost! if response["Content-Length"].to_i > max_bytes
         response.read_body do |chunk|
           lost! if body.bytesize + chunk.bytesize > max_bytes
-          lost! if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
           body << chunk
         end
       end

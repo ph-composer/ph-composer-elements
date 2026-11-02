@@ -17,6 +17,8 @@ module PhComposerElements
     UUID = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/.freeze
     PAIRING = /\A[A-Z2-9]{4}-[A-Z2-9]{4}\z/.freeze
     CURSOR = /\A[A-Za-z0-9._~-]{1,1024}\z/.freeze
+    TIMESTAMP = /\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})\z/.freeze
+    VALID_FOR_MS = { "allowed" => 5_000, "reload_required" => 0 }.freeze
     TOKEN = /\A[A-Za-z0-9._~-]{16,512}\z/.freeze
     PAGE_BYTES = 32 * 1024 * 1024
     PAGE_LIMIT = 1_000
@@ -130,7 +132,7 @@ module PhComposerElements
 
     # One page of a snapshot's kind; an empty cursor is the first page.
     def page(access, library_id, snapshot_id, kind, cursor: nil, limit: PAGE_LIMIT)
-      invalid! unless KINDS.include?(kind) && (cursor.nil? || CURSOR.match?(cursor)) &&
+      invalid! unless KINDS.include?(kind) && (cursor.nil? || cursor == "" || CURSOR.match?(cursor)) &&
                       limit.is_a?(Integer) && limit.between?(1, PAGE_LIMIT)
       query = URI.encode_www_form("cursor" => cursor.to_s, "limit" => limit)
       path = "/libraries/#{segment(library_id)}/snapshots/#{segment(snapshot_id)}/#{kind}?#{query}"
@@ -154,8 +156,9 @@ module PhComposerElements
       payload = { "snapshot_id" => snapshot_id, "operation_id" => operation_id, "selections" => selections }
       body = expect(@http.post("/libraries/#{segment(library_id)}/use-check", payload, :bearer => bearer(access)),
                     200)
-      valid = %w[allowed reload_required].include?(body["decision"]) && Secure.equal?(body["digest"], expected) &&
-              body["checked_at"].is_a?(String) && count?(body["valid_for_ms"], 0)
+      valid = VALID_FOR_MS.key?(body["decision"]) && Secure.equal?(body["digest"], expected) &&
+              body["checked_at"].is_a?(String) && TIMESTAMP.match?(body["checked_at"]) &&
+              body["valid_for_ms"] == VALID_FOR_MS[body["decision"]]
       malformed! unless valid
 
       { "decision" => body["decision"], "checked_at" => body["checked_at"],

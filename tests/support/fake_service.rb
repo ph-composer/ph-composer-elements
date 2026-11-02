@@ -86,6 +86,7 @@ class FakeService
     @requests << request
     status, extra, content = @handler.call(request)
     return sleep(1) if status == :hang
+    return drip(socket) if status == :drip
     return if status == :close
 
     content = JSON.generate(content) unless content.is_a?(String)
@@ -107,6 +108,14 @@ class FakeService
     @errors << error
   ensure
     socket.close unless socket.closed?
+  end
+
+  # Response headers a byte at a time, never finishing.
+  def drip(socket)
+    "HTTP/1.1 200 OK\r\nX-Slow: #{'a' * 100}".each_char do |char|
+      socket.write(char)
+      sleep 0.05
+    end
   end
 
   def tls_server

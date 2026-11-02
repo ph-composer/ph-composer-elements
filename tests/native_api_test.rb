@@ -182,6 +182,16 @@ class NativeApiTest < ConnectorTest
       assert_lost { @api.page(ACCESS, LIBRARY, SNAPSHOT, "frames", :limit => 2) }
     end
     assert_raises(PhComposerElements::Refusal) { @api.page(ACCESS, LIBRARY, SNAPSHOT, "walls") }
+
+    @service.handler = lambda do |_request|
+      FakeService.json(200, { "snapshot_id" => SNAPSHOT, "kind" => "frames", "wire_schema_version" => 1,
+                              "rows" => [], "next_cursor" => nil })
+    end
+    @api.page(ACCESS, LIBRARY, SNAPSHOT, "frames", :cursor => "")
+    @api.page(ACCESS, LIBRARY, SNAPSHOT, "frames")
+    paths = @service.recorded.map(&:path).last(2)
+    assert_equal 1, paths.uniq.length
+    assert_includes paths.first, "cursor=&limit=1000"
   end
 
   def test_the_use_check_digest_matches_the_services_fixed_vector
@@ -207,11 +217,19 @@ class NativeApiTest < ConnectorTest
     assert_equal({ "snapshot_id" => SNAPSHOT, "operation_id" => uuid(9), "selections" => selections },
                  @service.recorded.first.json)
 
-    @service.handler = lambda do |_request|
-      FakeService.json(200,
-                       { "decision" => "allowed", "digest" => "0" * 64, "checked_at" => "x", "valid_for_ms" => 5000 })
+    [{ "digest" => "0" * 64 }, { "checked_at" => "not-a-time" }, { "valid_for_ms" => 86_400_000 },
+     { "decision" => "reload_required" }, { "decision" => "reauthorization_required" }].each do |change|
+      @service.handler = lambda do |_request|
+        FakeService.json(200, { "decision" => "allowed", "digest" => digest, "checked_at" => "2026-11-02T00:00:00Z",
+                                "valid_for_ms" => 5000 }.merge(change))
+      end
+      assert_lost { use_check(selections) }
     end
-    assert_lost { use_check(selections) }
+    @service.handler = lambda do |_request|
+      FakeService.json(200, { "decision" => "reload_required", "digest" => digest,
+                              "checked_at" => "2026-11-02T00:00:00.123456+00:00", "valid_for_ms" => 0 })
+    end
+    assert_equal "reload_required", use_check(selections)["decision"]
   end
 
   def test_network_failures_split_by_whether_the_request_left
@@ -229,6 +247,23 @@ class NativeApiTest < ConnectorTest
 
     @service.handler = ->(_request) { [:close, {}, ""] }
     assert_lost { @api.refresh(REFRESH) }
+  end
+
+  def test_the_whole_exchange_has_a_deadline_headers_included
+    @service.handler = ->(_request) { [:drip, {}, ""] }
+    bounded = PhComposerElements::NativeApi.new(@service.config,
+                                                PhComposerElements::Http.new(@service.config, :total => 0.5))
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_lost { bounded.revoke(REFRESH) }
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 2
+
+    @service.handler = lambda do |_request|
+      sleep 0.3
+      FakeService.json(200, {})
+    end
+    late = PhComposerElements::NativeApi.new(@service.config,
+                                             PhComposerElements::Http.new(@service.config, :total => 0.1))
+    assert_lost { late.revoke(REFRESH) }
   end
 
   def test_responses_are_bounded_before_parsing_and_never_decoded

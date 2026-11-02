@@ -1,0 +1,6 @@
+/_private/
+/.bundle/
+/vendor/
+/build/
+*.rbz
+.DS_Store

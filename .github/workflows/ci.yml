@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    name: make ci (Ruby ${{ matrix.ruby-version }})
+    # ruby-builder publishes 2.7.2 and 3.2.2 only for this image; a newer one would 404 them.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # 2.7.2 is what SketchUp 2023 embeds, the support floor; 3.2.2 is the current host.
+        ruby-version: ["2.7.2", "3.2.2"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1.335.0
+        with:
+          ruby-version: ${{ matrix.ruby-version }}
+          # Installs rubocop so `make lint` runs instead of taking its skip path.
+          bundler-cache: true
+
+      - name: make ci
+        run: make ci RUBY=$(which ruby)

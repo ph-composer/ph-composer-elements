@@ -1,0 +1,29 @@
+# PH-Composer's rule set: every department off except Layout, plus the two Style cops below.
+
+AllCops:
+  DisabledByDefault: true
+  TargetRubyVersion: 2.7
+  SuggestExtensions: false
+  NewCops: enable
+  Exclude:
+    - "_private/**/*"
+    - "vendor/**/*"
+    - "build/**/*"
+
+Style/FrozenStringLiteralComment:
+  Enabled: true
+
+Style/Semicolon:
+  Enabled: true
+
+Layout:
+  Enabled: true
+
+Layout/LineLength:
+  Enabled: true
+  Max: 120
+  AllowQualifiedName: false
+
+Layout/HashAlignment:
+  EnforcedHashRocketStyle: key
+  EnforcedColonStyle: key

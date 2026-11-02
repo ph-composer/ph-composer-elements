@@ -12,7 +12,9 @@
 # PHE_SESSION_FILE holds one line, `__Host-phe_session=<value>`, from the service's
 # `make dev-signin AS=<persona>`; choose a persona that is no firm's Owner or Admin, so consent
 # needs no second factor. It starts two broker transactions (the service allows ten per ten
-# minutes per address). The receipt printed on stdout holds statuses, counts and booleans only.
+# minutes per address). The receipt printed on stdout holds statuses, counts and booleans only;
+# the job exits 1 when any expected value is missing or different. The chosen firm needs at least
+# one Library record (the service's dev seed gives Firm B synthetic ones).
 
 require "json"
 require "net/http"
@@ -21,6 +23,18 @@ require_relative "../support/sketchup_stub"
 require_relative "../../ph_composer_elements/seam"
 
 module LocalStack
+  # What a passing run records. `rows` and `seconds` vary and are reported, not compared.
+  EXPECTED = {
+    "authorizing" => true, "connected" => true, "callback_answer" => "200", "label_is_firm" => true,
+    "stored_items" => 1, "store_has_refresh_only" => true, "settings_has_connection_id" => true,
+    "unchanged_reuses_snapshot" => true, "use_check" => "allowed", "refresh_rotated" => true,
+    "after_refresh_state" => "connected", "restart_state" => "connected", "restart_refresh" => "connected",
+    "reuse_refused" => [401, "auth.revoked"], "after_reuse" => [401, "auth.revoked"],
+    "after_reuse_state" => "reauthorization_required", "second_connected" => true,
+    "listed_before_disconnect" => true, "listed_after_disconnect" => false, "disconnected" => "disconnected",
+    "store_after_disconnect" => 0
+  }.freeze
+
   # PH-Composer's credential store stands in as a Hash; the job checks what it holds.
   class Store
     attr_reader :items
@@ -146,6 +160,7 @@ module LocalStack
     receipt["unchanged_reuses_snapshot"] = reader.load(kinds).equal?(snapshot)
 
     row = snapshot["rows"].values.flatten.first
+    receipt["use_check"] = "no record to check: give the firm a Library record" unless row
     if row
       kind = snapshot["rows"].find { |_kind, rows| rows.include?(row) }.first
       revision = snapshot["source_revisions"]["#{kind}/#{row['library_id']}/#{row['record_id']}"]
@@ -199,10 +214,17 @@ module LocalStack
     receipt
   end
 
+  # The keys whose values differ from EXPECTED, and whether any row was read.
+  def failures(receipt)
+    failed = EXPECTED.reject { |key, value| receipt[key] == value }.keys
+    failed << "rows" unless receipt["rows"].is_a?(Hash) && receipt["rows"].values.sum.positive?
+    failed
+  end
+
   def drive(seconds = 30)
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
     until yield
-      return if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      raise "timed out after #{seconds} s" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
 
       UI.run_timers
       sleep 0.02
@@ -214,6 +236,15 @@ if $PROGRAM_NAME == __FILE__
   origin = ENV.fetch("PHE_ORIGIN", "http://localhost:5173")
   cookie = File.read(ENV.fetch("PHE_SESSION_FILE")).strip
   firm = ENV.fetch("PHE_FIRM", "Firm B (synthetic)")
-  receipt = LocalStack.run(:origin => origin, :cookie => cookie, :firm => firm)
+  receipt = begin
+    LocalStack.run(:origin => origin, :cookie => cookie, :firm => firm)
+  rescue StandardError => error
+    # The class and the job's own text only: an exception from the client carries a code, never
+    # a credential, and the job's own messages name routes and states.
+    { "failure" => "#{error.class.name}: #{error.message}" }
+  end
+  failed = LocalStack.failures(receipt)
+  receipt["failed"] = failed
   puts JSON.pretty_generate(receipt)
+  exit(failed.empty? ? 0 : 1)
 end

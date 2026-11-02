@@ -134,7 +134,10 @@ module LocalStack
         :config => config, :api => api, :settings => settings, :clock => clock,
         :credentials => PhComposerElements::Credentials.new(store, PhComposerElements::Seam::PROVIDER_KIND),
         :changed => -> { changes[name] += 1 },
-        :browser => ->(url) { consented = Thread.new { consent.call(url) } }
+        :browser => lambda { |url|
+          consented = Thread.new { consent.call(url) }
+          consented.report_on_exception = false
+        }
       )
     end
     connection = build.call(:first)
@@ -144,7 +147,11 @@ module LocalStack
     drive { changes[:first].positive? && connection.status["state"] != "authorizing" }
     status = connection.status
     receipt["connected"] = status["state"] == "connected"
-    receipt["callback_answer"] = consented&.value
+    receipt["callback_answer"] = begin
+      consented&.value
+    rescue StandardError => error
+      LocalStack.diagnostic(error)
+    end
     receipt["label_is_firm"] = status["label"] == firm
     receipt["stored_items"] = store.items.length
     stored = store.items.values.first.to_s
@@ -214,6 +221,12 @@ module LocalStack
     receipt
   end
 
+  # What a failure may say: the connector's coded refusals give their code, anything else only
+  # its class. A message can carry response text, and a response can carry a credential.
+  def diagnostic(error)
+    error.is_a?(PhComposerElements::Refusal) ? "#{error.class.name} #{error.code}" : error.class.name
+  end
+
   # The keys whose values differ from EXPECTED, and whether any row was read.
   def failures(receipt)
     failed = EXPECTED.reject { |key, value| receipt[key] == value }.keys
@@ -239,9 +252,7 @@ if $PROGRAM_NAME == __FILE__
   receipt = begin
     LocalStack.run(:origin => origin, :cookie => cookie, :firm => firm)
   rescue StandardError => error
-    # The class and the job's own text only: an exception from the client carries a code, never
-    # a credential, and the job's own messages name routes and states.
-    { "failure" => "#{error.class.name}: #{error.message}" }
+    { "failure" => LocalStack.diagnostic(error) }
   end
   failed = LocalStack.failures(receipt)
   receipt["failed"] = failed

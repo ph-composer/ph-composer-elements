@@ -216,18 +216,19 @@ class ComposerSeamTest < PhComposerTestCase
     assert_equal "ready", load.fetch("state")
   end
 
-  # The service numbers a Library that never had a record revision 0; PH-Composer's snapshot needs a
-  # positive one. The load fails with the connector's declared code rather than an invalid answer.
-  def test_a_library_at_revision_zero_fails_as_empty
+  # The service numbers a Library that never had a record revision 0; it loads ready and empty.
+  def test_a_library_that_never_had_a_record_loads_ready_and_empty
     connect
+    @broker.rows = { "materials" => [], "frames" => [], "glazings" => [] }
     @broker.override(%r{\AGET /libraries/.+/manifest\z}) do |request, _query|
       @broker.send(:authorized, request) do
         status, headers, body = @broker.send(:manifest, request)
         [status, headers, body.merge("library_revision" => 0)]
       end
     end
-    failed = load
-    assert_equal ["unavailable", "library.empty"], [failed.fetch("state"), failed.dig("failure", "code")]
+    loaded = load
+    assert_equal ["ready", 0, 0],
+                 [loaded.fetch("state"), loaded.fetch("total"), loaded.dig("snapshot", "library_revision")]
   end
 
   # A snapshot the reader loaded for several kinds hands PH-Composer each kind's revisions alone.

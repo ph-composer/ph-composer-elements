@@ -131,10 +131,13 @@ module PhElementsHost
   # Makes the service unreachable for this SketchUp only. Net::HTTP resolves its proxy from an
   # http:// URI, so `http_proxy` is the variable that counts, not `https_proxy`.
   PROXY_VARIABLES = %w[http_proxy HTTP_PROXY].freeze
+  BYPASS_VARIABLES = %w[no_proxy NO_PROXY].freeze
 
+  # A bypass list naming the service would skip the dead proxy, so it is cleared too.
   def offline!
-    @saved_proxy ||= PROXY_VARIABLES.to_h { |name| [name, ENV.fetch(name, nil)] }
+    @saved_proxy ||= (PROXY_VARIABLES + BYPASS_VARIABLES).to_h { |name| [name, ENV.fetch(name, nil)] }
     PROXY_VARIABLES.each { |name| ENV[name] = "http://127.0.0.1:9" }
+    BYPASS_VARIABLES.each { |name| ENV.delete(name) }
     connection.instance_variable_set(:@access_expires, 0)
     nil
   end

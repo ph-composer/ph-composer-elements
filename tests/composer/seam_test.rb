@@ -115,7 +115,7 @@ class ComposerSeamTest < PhComposerTestCase
   end
 
   def assert_no_secret(value)
-    text = JSON.generate(value)
+    text = value.is_a?(String) ? value : JSON.generate(value)
     secrets.compact.each { |secret| refute_includes text, secret }
   end
 
@@ -160,6 +160,13 @@ class ComposerSeamTest < PhComposerTestCase
                  sent.fetch("selections")
     source = materials.first.dig("values", "source")
     assert_equal [1, KIND], source.values_at("source_revision", "provider_kind")
+    # What the copy wrote into the model, what PH-Composer's dialogs read, and its diagnostics log.
+    assert_no_secret(materials)
+    stored = Array(Sketchup.active_model.attribute_dictionaries).map(&:inspect).join("\n")
+    assert_includes stored, page.dig("rows", 0, "record_id"), "the model holds the copy's provenance"
+    assert_no_secret(stored)
+    assert_no_secret([listed, page, catalog("materials")])
+    assert_no_secret(PhComposer::Diagnostics.recent_lines(1_000_000).to_s)
   end
 
   def test_a_use_the_service_does_not_allow_writes_nothing

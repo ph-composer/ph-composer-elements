@@ -44,11 +44,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # PH-Composer (AGPL, public) at the commit the seam was built against; checked out, never vendored.
+      # PH-Composer (AGPL, public) at the commit the connector is tested against; checked out, never vendored.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ph-composer/ph-composer-skp
-          ref: 0a5a7a339bc31215bc05c925c724d184a3b0cdcd
+          ref: a1866fabdf611b085cf22a75a2068b56e6757c90
           path: _composer
           persist-credentials: false
 

@@ -19,11 +19,10 @@ module PhComposerElements
     PROVIDER_KIND = "ph_elements.library.hosted"
     # No `settings`: the connector has none a user sets (the developer origin is a developer default).
     LIFECYCLE = %i[connect disconnect reauthorize].freeze
-    # Only `poll_load` raises: every load failure is one of Refusals' diagnostics, `library.empty`
-    # (a Library that never had a record), or PH-Composer's own `library.provider_invalid` when a
-    # snapshot does not fit its Batch. The use check answers instead of raising, and the lifecycle
-    # actions return at once.
-    POLL_REFUSES = (Refusals::DIAGNOSTICS + %w[library.empty library.provider_invalid]).uniq.freeze
+    # Only `poll_load` raises: every load failure is one of Refusals' diagnostics or PH-Composer's
+    # own `library.provider_invalid` when a snapshot does not fit its Batch. The use check answers
+    # instead of raising, and the lifecycle actions return at once.
+    POLL_REFUSES = (Refusals::DIAGNOSTICS + %w[library.provider_invalid]).uniq.freeze
     REFUSES = { :begin_load => [], :poll_load => POLL_REFUSES,
                 :cancel_load => [], :authorize_use => [], :connect => [], :disconnect => [],
                 :reauthorize => [] }.freeze

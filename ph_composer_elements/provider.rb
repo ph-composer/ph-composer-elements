@@ -190,12 +190,8 @@ module PhComposerElements
     end
 
     # One kind of a loaded snapshot, with that kind's source revisions only (PH-Composer refuses a
-    # revision keyed to another kind; a snapshot loaded for several kinds holds them all). The
-    # service numbers a Library that never had a record revision 0, which PH-Composer's snapshot
-    # cannot carry: that load ends as `library.empty`, not as an invalid answer.
+    # revision keyed to another kind; a snapshot loaded for several kinds holds them all).
     def revisioned(snapshot, kind)
-      raise Runtime.coded("library.empty") if snapshot["snapshot"]["library_revision"].zero?
-
       prefix = "#{kind}/"
       revisions = snapshot["source_revisions"].select { |key, _revision| key.start_with?(prefix) }
       batch = PhComposer::Library::Provider::Batch.new(:rows => snapshot["rows"].fetch(kind), :warnings => [],

@@ -1,0 +1,143 @@
+# frozen_string_literal: true
+
+# Host-run helpers for PH-Composer case LH1 and its follow-ups, loaded into a running SketchUp
+# through PH-Composer's development host bridge:
+#
+#   uv run tools/hostkit/host_bridge.py eval "load '<this file>'; PhElementsHost.connections"
+#
+# Development only; never part of the RBZ. Every reader returns statuses, codes and values, never a
+# credential. Written from the 2026-11-03 06.8 runs (README.md beside this file).
+module PhElementsHost
+  PROVIDER = "ph_elements.library.firm"
+  KIND = "ph_elements.library.hosted"
+
+  module_function
+
+  def context
+    session = PhComposer::Sessions.for(Sketchup.active_model)
+    PhComposer::API.connect(:session_id => session.id, :capabilities => %w[read view model_write setup])
+  end
+
+  def query(name, params = {})
+    PhComposer::API.query(:context => context, :name => name, :params => params).fetch("value")
+  end
+
+  def setup(name, params)
+    PhComposer::API.setup(:context => context, :name => name, :params => params)
+  end
+
+  def invoke(name, params)
+    session = PhComposer::Sessions.for(Sketchup.active_model)
+    @sequence = (@sequence || 1000) + 1
+    PhComposer::API.invoke(:context => context, :name => name, :params => params,
+                           :request => { "sequence" => @sequence, "expected_revision" => session.revision })
+  end
+
+  # The Libraries rows for the hosted provider: state, label and, while signing in, the pairing code.
+  def connections
+    query("ph_composer.library.connections").map { |row| row.slice("state", "label", "pairing_display") }
+  end
+
+  def lifecycle(action)
+    setup("ph_composer.library.connections.#{action}", "provider_kind" => KIND).slice("status", "code")
+  end
+
+  def load(kind, provider: PROVIDER)
+    setup("ph_composer.library.load", "provider_id" => provider, "kind" => kind).slice("status", "code")
+  end
+
+  def catalog(kind, provider: PROVIDER)
+    query("ph_composer.library.catalog", "provider_id" => provider, "kind" => kind)
+  end
+
+  def summary(kind, provider: PROVIDER)
+    page = catalog(kind, :provider => provider)
+    { "state" => page["state"], "total" => page["total"],
+      "library_revision" => page.dig("snapshot", "library_revision"), "failure" => page.dig("failure", "code") }
+  end
+
+  # Copies one catalog row (the first when `record_id` is nil). `choice` is create, keep_local or
+  # use_library; the last needs `local_id` and `expected_values` from a keep_local result's resolution.
+  def copy(kind, choice, record_id: nil, provider: PROVIDER, **extra)
+    page = catalog(kind, :provider => provider)
+    row = record_id ? page["rows"].find { |each| each["record_id"] == record_id } : page["rows"].first
+    params = { "provider_id" => provider, "kind" => kind, "generation" => page["generation"],
+               "library_id" => row["library_id"], "record_id" => row["record_id"], "choice" => choice }
+    invoke("ph_composer.library.copy", params.merge(extra.transform_keys(&:to_s)))
+  end
+
+  def materials
+    query("ph_composer.assemblies.materials.all").fetch("records")
+  end
+
+  # Each local Material's provenance: name, source kind, revision and a fingerprint prefix.
+  def sources
+    materials.map do |record|
+      source = record.dig("values", "source") || {}
+      { "name" => record.dig("values", "name"), "provider_kind" => source["provider_kind"],
+        "revision" => source["source_revision"], "fingerprint" => source["fingerprint"].to_s[0, 12] }
+    end
+  end
+
+  def connection
+    PhComposerElements::Seam.runtime.connection
+  end
+
+  # The stored credential's state as a code: "credential", "none", or the refusal (credential.spent,
+  # credential.issuer_mismatch, ...). Never the value.
+  def credential_state
+    id = connection.instance_variable_get(:@connection_id)
+    return "none" unless id
+
+    connection.instance_variable_get(:@credentials).read(id) ? "credential" : "none"
+  rescue PhComposerElements::Refusal => e
+    e.code
+  end
+
+  # Captures the consent URL instead of (or as well as) opening it, so a test browser can drive it.
+  # Read it back with `PhElementsHost.consent_url`.
+  def capture_consent!(open: true)
+    @consent_url = nil
+    connection.instance_variable_set(:@browser, lambda { |url|
+      @consent_url = url
+      UI.openURL(url) if open
+    })
+    nil
+  end
+
+  def consent_url
+    @consent_url
+  end
+
+  # Holds the next refresh's replacement credential write (the spent marker is written first) and
+  # touches `marker` when the hold starts; kill SketchUp from the shell while the file exists.
+  def hold_replacement_write!(marker, seconds: 60)
+    count = 0
+    hold = Module.new do
+      define_method(:write) do |*args|
+        count += 1
+        if count == 2
+          File.write(marker, Time.now.utc.iso8601(3))
+          sleep seconds
+        end
+        super(*args)
+      end
+    end
+    PhComposer::Library::Connection::CredentialStore::Keychain.prepend(hold)
+    connection.instance_variable_set(:@access_expires, 0)
+    nil
+  end
+
+  # Makes the service unreachable for this SketchUp only. Net::HTTP resolves its proxy from an
+  # http:// URI, so `http_proxy` is the variable that counts, not `https_proxy`.
+  def offline!
+    ENV["http_proxy"] = ENV["HTTP_PROXY"] = "http://127.0.0.1:9"
+    connection.instance_variable_set(:@access_expires, 0)
+    nil
+  end
+
+  def online!
+    %w[http_proxy HTTP_PROXY].each { |name| ENV.delete(name) }
+    nil
+  end
+end

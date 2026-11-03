@@ -169,6 +169,33 @@ class ComposerSeamTest < PhComposerTestCase
     assert_no_secret(PhComposer::Diagnostics.recent_lines(1_000_000).to_s)
   end
 
+  # Both of PH-Composer's exports, after a hosted copy: the model export every contributor writes and
+  # the Library file export, which carries each record's origin.
+  def test_neither_export_carries_a_credential_after_a_hosted_copy
+    connect
+    page = load
+    assert_equal "committed", invoke("ph_composer.library.copy", copy_params(page)).fetch("effect")
+    record = page.dig("rows", 0, "record_id")
+
+    model = PhComposer::Export::Collection.build(Sketchup.active_model, :run_id => SecureRandom.uuid)
+    exported = JSON.generate(model.document)
+    assert_includes exported, materials.first.fetch("id"), "the model export holds the copied Material"
+    assert_no_secret(exported)
+
+    Dir.mktmpdir("ph-elements-export") do |directory|
+      path = File.join(directory, "library.json")
+      context = API.connect(:session_id => @session.id, :capabilities => %w[read export])
+      approval = PhComposer::NativeApproval::Granted.new(:path => path, :replace => true)
+      result = PhComposer::Dispatch.new.file_export(context, "ph_composer.library.export_file", {},
+                                                    :approval => approval)
+      assert_equal "completed", result.fetch("status"), result.inspect
+      written = File.read(path)
+      assert_includes written, record, "the Library export names the copy's origin"
+      assert_no_secret(written)
+      assert_no_secret(result)
+    end
+  end
+
   def test_a_use_the_service_does_not_allow_writes_nothing
     connect
     page = load

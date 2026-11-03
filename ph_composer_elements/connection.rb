@@ -51,6 +51,7 @@ module PhComposerElements
       @observers = []
       @state = "disconnected"
       @diagnostic = nil
+      @pairing = nil
       @refreshing = false
       @attempt = 0
       @prior = nil
@@ -72,7 +73,10 @@ module PhComposerElements
     def status
       @mutex.synchronize do
         label = @label && !@label.strip.empty? ? "#{LABEL}: #{@label.strip}"[0, 200] : LABEL
-        { "state" => @state, "label" => label, "connection_id" => @connection_id }
+        value = { "state" => @state, "label" => label, "connection_id" => @connection_id }
+        # While signing in, the code the consent page shows, so the user can match the two.
+        value["pairing_display"] = @pairing if @state == "authorizing" && @pairing
+        value
       end
     end
 
@@ -218,6 +222,7 @@ module PhComposerElements
     def transition(state, diagnostic)
       @state = state
       @diagnostic = diagnostic
+      @pairing = nil
     end
 
     def notify
@@ -255,7 +260,8 @@ module PhComposerElements
       started = @api.create_transaction(:redirect_uri => waiting.redirect_uri, :state => pkce.state,
                                         :challenge => pkce.challenge, :installation_label => label)
       launch = started["launch_url"]
-      current!(attempt) { nil }
+      current!(attempt) { @pairing = started["pairing_display"] }
+      notify
       @host.defer do
         @browser.call(launch)
       rescue StandardError

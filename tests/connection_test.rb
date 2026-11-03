@@ -69,6 +69,18 @@ class ConnectionTest < ConnectorTest
     assert_match(/\APH-Composer on SketchUp/, sent["installation_label"])
   end
 
+  def test_a_sign_in_shows_the_consent_pages_code_while_authorizing_and_not_after
+    connection = build
+    connection.connect
+    drive { consent_ready?(1) }
+    assert_equal %w[authorizing ABCD-EF23], connection.status.values_at("state", "pairing_display")
+    consent = Thread.new { @broker.consent }
+    drive { connection.status["state"] != "authorizing" }
+    value_within(consent)
+    assert_equal "connected", connection.status["state"]
+    refute connection.status.key?("pairing_display")
+  end
+
   def test_the_consent_pages_cancel_leaves_the_connection_disconnected
     connection = connect(:error => "access_denied")
     assert_equal "disconnected", connection.status["state"]

@@ -231,6 +231,18 @@ class ComposerSeamTest < PhComposerTestCase
                  [loaded.fetch("state"), loaded.fetch("total"), loaded.dig("snapshot", "library_revision")]
   end
 
+  # Libraries setup shows the consent page's code while signing in, and drops it once connected.
+  def test_libraries_setup_lists_the_consent_pages_code_while_signing_in
+    lifecycle("connect")
+    drive { UI.opened_urls.length.positive? && listed.key?("pairing_display") }
+    assert_equal %w[authorizing ABCD-EF23], listed.values_at("state", "pairing_display")
+    consent = Thread.new { @broker.consent }
+    drive { listed.fetch("state") != "authorizing" }
+    assert_equal "200", consent.value
+    assert_equal "connected", listed.fetch("state")
+    refute listed.key?("pairing_display")
+  end
+
   # A snapshot the reader loaded for several kinds hands PH-Composer each kind's revisions alone.
   def test_a_snapshot_read_for_several_kinds_loads_each_kind_alone
     connect

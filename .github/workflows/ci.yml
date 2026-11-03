@@ -48,7 +48,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ph-composer/ph-composer-skp
-          ref: a1866fabdf611b085cf22a75a2068b56e6757c90
+          ref: 8301bd0267b16122b47d6f3bbf479845c6a0cba1
           path: _composer
           persist-credentials: false
 

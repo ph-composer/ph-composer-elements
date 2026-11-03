@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "delegate"
 require_relative "test_helper"
 require_relative "support/fake_broker"
 require_relative "../ph_composer_elements/seam"
@@ -67,6 +68,54 @@ class ConnectionTest < ConnectorTest
     assert_equal "S256", sent["code_challenge_method"]
     assert_match %r{\Ahttp://127\.0\.0\.1:\d+/ph-elements/callback\z}, sent["redirect_uri"]
     assert_match(/\APH-Composer on SketchUp/, sent["installation_label"])
+  end
+
+  def test_a_sign_in_shows_the_consent_pages_code_while_authorizing_and_not_after
+    connection = build
+    notified = []
+    @on_change = -> { notified << connection.status.values_at("state", "pairing_display") }
+    connection.connect
+    drive { consent_ready?(1) }
+    assert_equal %w[authorizing ABCD-EF23], connection.status.values_at("state", "pairing_display")
+    assert_includes notified, %w[authorizing ABCD-EF23], "PH-Composer is told when the code arrives"
+    consent = Thread.new { @broker.consent }
+    drive { connection.status["state"] != "authorizing" }
+    value_within(consent)
+    assert_equal "connected", connection.status["state"]
+    refute connection.status.key?("pairing_display")
+  end
+
+  # A transaction answer that arrives after its attempt was abandoned never shows its code.
+  def test_a_stale_transactions_code_is_never_shown
+    gate = Queue.new
+    calls = 0
+    gated = Class.new(SimpleDelegator) do
+      define_method(:create_transaction) do |**options|
+        calls += 1
+        first = calls == 1
+        answer = __getobj__.create_transaction(**options)
+        gate.pop if first
+        answer.merge("pairing_display" => first ? "OLD1-OLD1" : "NEW2-NEW2")
+      end
+    end.new(api)
+    connection = build(gated)
+    shown = []
+    @on_change = -> { shown << connection.status["pairing_display"] }
+    connection.connect
+    drive { calls == 1 }
+    connection.disconnect
+    connection.connect
+    drive { connection.status["pairing_display"] == "NEW2-NEW2" }
+    gate << :release
+    settle = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 0.5
+    until Process.clock_gettime(Process::CLOCK_MONOTONIC) > settle
+      UI.run_timers
+      sleep 0.01
+    end
+    assert_equal "NEW2-NEW2", connection.status["pairing_display"]
+    refute_includes shown, "OLD1-OLD1"
+    connection.disconnect
+    refute connection.status.key?("pairing_display")
   end
 
   def test_the_consent_pages_cancel_leaves_the_connection_disconnected
@@ -722,13 +771,14 @@ class ConnectionTest < ConnectorTest
     @api ||= PhComposerElements::NativeApi.new(@broker.config, PhComposerElements::Http.new(@broker.config))
   end
 
-  def build
+  def build(client = api)
     PhComposerElements::Connection.new(
-      :config => @broker.config, :api => api, :settings => @settings,
+      :config => @broker.config, :api => client, :settings => @settings,
       :credentials => PhComposerElements::Credentials.new(@store, PROVIDER),
       :changed => lambda {
         @changed_threads << Thread.current
         @changes += 1
+        @on_change&.call
       }, :clock => -> { @now },
       :browser => ->(url) { @opened << url }
     )

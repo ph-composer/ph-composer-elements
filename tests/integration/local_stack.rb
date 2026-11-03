@@ -54,7 +54,8 @@ module LocalStack
     build = lambda do |name|
       PhComposerElements::Connection.new(
         :config => config, :api => api, :settings => settings, :clock => clock,
-        :credentials => PhComposerElements::Credentials.new(store, PhComposerElements::Seam::PROVIDER_KIND),
+        :credentials => PhComposerElements::Credentials.new(store, PhComposerElements::Seam::PROVIDER_KIND,
+                                                            :issuer => config.issuer),
         :changed => -> { changes[name] += 1 },
         :browser => lambda { |url|
           consented = Thread.new { consent.call(url) }

@@ -67,10 +67,12 @@ module PhComposerElements
     end
     alias to_s inspect
 
-    # PH-Composer's view: state, label and the public connection ID. Never a credential.
+    # PH-Composer's view: state, label and the public connection ID. Never a credential. The label
+    # names the firm once a read has learned it, within PH-Composer's 200 characters.
     def status
       @mutex.synchronize do
-        { "state" => @state, "label" => @label || LABEL, "connection_id" => @connection_id }
+        label = @label && !@label.strip.empty? ? "#{LABEL}: #{@label.strip}"[0, 200] : LABEL
+        { "state" => @state, "label" => label, "connection_id" => @connection_id }
       end
     end
 
@@ -157,8 +159,10 @@ module PhComposerElements
       raise
     end
 
-    # Any thread. What a Library read learned about connection `connection_id` (for example a
-    # paused firm). A report about a connection this one no longer holds changes nothing.
+    # Any thread. What a Library read learned about connection `connection_id`. A refused credential
+    # needs a new sign-in; anything else (a paused firm, an offline service) is kept as the
+    # diagnostic and leaves the connection usable for the next load. A report about a connection
+    # this one no longer holds changes nothing.
     def report(code, connection_id)
       outcome = Refusals.outcome(code)
       changed = @mutex.synchronize do
@@ -167,8 +171,8 @@ module PhComposerElements
         before = @state
         if outcome.connection == "reauthorization_required"
           drop_credentials
-        elsif outcome.connection == "unavailable" && @state == "connected"
-          transition("unavailable", outcome.diagnostic)
+        else
+          @diagnostic = outcome.diagnostic
         end
         before != @state
       end
@@ -176,15 +180,16 @@ module PhComposerElements
       notify if changed
     end
 
-    # Any thread. A successful read on connection `connection_id`: unavailable becomes connected.
+    # Any thread. A successful read on connection `connection_id`: the last diagnostic is cleared and
+    # the firm's name kept for the label.
     def recovered(connection_id, label: nil)
       changed = @mutex.synchronize do
         next false unless connection_id == @connection_id
 
-        before = [@state, @label]
+        before = @label
         @label = label if label
-        transition("connected", nil) if @state == "unavailable"
-        before != [@state, @label]
+        @diagnostic = nil if @state == "connected"
+        before != @label
       end
       notify if changed
     end
@@ -336,7 +341,8 @@ module PhComposerElements
     end
 
     # Main thread: the sign-in's outcome. A failed sign-in returns to the connection held before
-    # it, if any; otherwise the refusal's state.
+    # it, if any; otherwise the refusal's state, and `unavailable` when only the service was (no
+    # credential is held then, so Connect is the way back).
     def authorized(attempt, error)
       @mutex.synchronize do
         next unless attempt == @attempt
@@ -347,10 +353,8 @@ module PhComposerElements
           outcome = Refusals.outcome(code)
           if @prior && credentials?
             transition(@prior, nil)
-          elsif outcome.connection == "reauthorization_required" || outcome.connection == "unavailable"
-            transition(outcome.connection, outcome.diagnostic)
           else
-            transition("disconnected", outcome.diagnostic)
+            transition(outcome.connection || "unavailable", outcome.diagnostic)
           end
         end
         @prior = nil
@@ -442,7 +446,6 @@ module PhComposerElements
       @access_token = tokens.access_token
       @access_expires = @clock.call + tokens.expires_in
       @retry_at = nil
-      transition("connected", nil) if @state == "unavailable"
       nil
     end
 
@@ -480,7 +483,7 @@ module PhComposerElements
       @refresh_token = token if @refresh_token.nil?
       @retry_at = @clock.call + [BACKOFF, retry_after.to_i].max
       @backoff_code = code
-      transition("unavailable", Refusals.outcome(code).diagnostic) if @state == "connected"
+      @diagnostic = Refusals.outcome(code).diagnostic
     end
 
     # Under the lock. The stored refresh credential is spent or refused: the item becomes a marker

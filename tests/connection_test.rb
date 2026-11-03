@@ -5,7 +5,7 @@ require_relative "support/fake_broker"
 require_relative "../ph_composer_elements/seam"
 
 class ConnectionTest < ConnectorTest
-  PROVIDER = "ph_elements.library"
+  PROVIDER = PhComposerElements::Seam::PROVIDER_KIND
 
   # PH-Composer's credential store, in memory: one value per (provider, connection).
   class FakeStore
@@ -52,7 +52,7 @@ class ConnectionTest < ConnectorTest
     connection = connect
     status = connection.status
     assert_equal "connected", status["state"]
-    assert_equal "Synthetic Firm", status["label"]
+    assert_equal "PH-Elements: Synthetic Firm", status["label"]
     family = @broker.live.first
     assert_equal family.connection_id, status["connection_id"]
     assert_equal [[PROVIDER, family.connection_id]], @store.items.keys
@@ -169,7 +169,7 @@ class ConnectionTest < ConnectorTest
       FakeService.json(503, { "code" => "auth.provider_unavailable", "correlation_id" => "c", "message" => "m" })
     end
     assert_raises(PhComposerElements::NativeApi::ServiceRefusal) { connection.with_access { nil } }
-    assert_equal "unavailable", connection.status["state"]
+    assert_equal ["connected", "library.service_unavailable"], [connection.status["state"], connection.diagnostic]
     assert_equal stored, @store.items
 
     @broker.override("POST /broker/token") { |request, _query| pass_through(request) }
@@ -178,13 +178,15 @@ class ConnectionTest < ConnectorTest
     assert_equal "connected", connection.status["state"]
   end
 
-  def test_an_unreachable_service_is_unavailable_and_keeps_the_credential
+  # PH-Composer starts a load only on a connected connection; an offline service must not need a
+  # new browser sign-in once it is back.
+  def test_an_unreachable_service_keeps_the_connection_and_the_credential
     connection = connect
     stored = @store.items.dup
     @broker.close
     @now += 400
     assert_raises(PhComposerElements::Http::Unsent) { connection.with_access { nil } }
-    assert_equal "unavailable", connection.status["state"]
+    assert_equal "connected", connection.status["state"]
     assert_equal "library.offline", connection.diagnostic
     assert_equal stored, @store.items
   end
@@ -428,14 +430,14 @@ class ConnectionTest < ConnectorTest
     assert_equal 2, @broker.live.first.generation
   end
 
-  def test_a_first_read_that_finds_the_firm_paused_makes_the_connection_unavailable
+  def test_a_first_read_that_finds_the_firm_paused_keeps_the_connection_with_the_diagnostic
     @broker.override("GET /me") do |request, _query|
       status, headers, body = @broker.send(:authorized, request) { |family| @broker.send(:me, family) }
       [status, headers, body.merge("fetch" => "paused")]
     end
     connection = connect
-    drive { connection.status["state"] == "unavailable" }
-    assert_equal "library.paused", connection.diagnostic
+    drive { connection.diagnostic == "library.paused" }
+    assert_equal "connected", connection.status["state"]
   end
 
   def test_a_kind_over_composers_budget_is_refused_while_it_loads
@@ -450,10 +452,10 @@ class ConnectionTest < ConnectorTest
     assert_equal 1, pages, "refused on the first page, before reading the rest"
   end
 
-  def test_a_missing_library_makes_the_connection_unavailable
+  def test_a_missing_library_is_a_load_outcome_that_keeps_the_connection
     connection = connect
     connection.report("library.not_found", connection.connection_id)
-    assert_equal ["unavailable", "library.not_found"], [connection.status["state"], connection.diagnostic]
+    assert_equal ["connected", "library.not_found"], [connection.status["state"], connection.diagnostic]
   end
 
   def test_a_known_connection_without_a_credential_needs_a_new_sign_in
@@ -477,6 +479,8 @@ class ConnectionTest < ConnectorTest
       outcome = PhComposerElements::Refusals.outcome(code)
       if state == "stale"
         assert_equal ["stale", nil], [outcome.load, outcome.connection], code
+      elsif state == "unavailable"
+        assert_equal ["unavailable", nil], [outcome.load, outcome.connection], code
       else
         assert_equal state, outcome.connection, code
         refute_equal "stale", outcome.load, code
@@ -548,15 +552,18 @@ class ConnectionTest < ConnectorTest
     assert_nil reader.last
   end
 
-  def test_a_paused_firm_makes_the_library_unavailable_not_empty
+  def test_a_paused_firm_makes_the_library_unavailable_not_empty_until_it_resumes
     connection = connect
     reader = PhComposerElements::Reader.new(connection, api)
     @broker.fetch = "paused"
     error = assert_raises(PhComposerElements::Refusal) { reader.load(%w[materials]) }
     assert_equal "library.paused", error.code
-    assert_equal "unavailable", connection.status["state"]
-    assert_equal "library.paused", connection.diagnostic
+    assert_equal ["connected", "library.paused"], [connection.status["state"], connection.diagnostic]
     assert_nil reader.last
+
+    @broker.fetch = "available"
+    assert_equal 3, reader.load(%w[materials])["rows"]["materials"].length
+    assert_nil connection.diagnostic
   end
 
   def test_the_use_check_returns_the_services_decision_for_this_selection
@@ -583,6 +590,102 @@ class ConnectionTest < ConnectorTest
                        :selections => selections)
     end
     assert_equal "connection.changed", error.code
+  end
+
+  # PH-Composer loads one kind at a time; each kind's use-check is checked against its own snapshot,
+  # even after the Library moved on and another kind was loaded from the newer one.
+  def test_kinds_loaded_one_at_a_time_each_keep_the_snapshot_their_use_check_names
+    connection = connect
+    reader = PhComposerElements::Reader.new(connection, api)
+    materials = reader.load(%w[materials])
+    assert_same materials, reader.load(%w[materials]), "the unchanged manifest reuses that kind's snapshot"
+    newer = "00000000-0000-4000-8000-000000000052"
+    @broker.snapshot_id = newer
+    glazings = reader.load(%w[glazings])
+    assert_equal [[%w[materials], FakeBroker::SNAPSHOT], [%w[glazings], newer]],
+                 [materials, glazings].map { |snapshot| [snapshot["rows"].keys, snapshot["snapshot"]["id"]] }
+    selection = [{ "kind" => "materials", "record_id" => @broker.send(:row, 1)["record_id"], "record_revision" => 1 }]
+    checked = reader.use_check(:snapshot_id => FakeBroker::SNAPSHOT, :operation_id => SecureRandom.uuid,
+                               :selections => selection, :library_id => FakeBroker::LIBRARY)
+    assert_equal "allowed", checked["decision"]
+    stale = assert_raises(PhComposerElements::Refusal) do
+      reader.use_check(:snapshot_id => newer, :operation_id => SecureRandom.uuid, :selections => selection)
+    end
+    assert_equal "connection.changed", stale.code, "materials were not loaded from the newer snapshot"
+    error = assert_raises(PhComposerElements::Refusal) do
+      reader.use_check(:snapshot_id => FakeBroker::SNAPSHOT, :operation_id => SecureRandom.uuid,
+                       :selections => selection, :library_id => "another-library")
+    end
+    assert_equal "connection.changed", error.code
+  end
+
+  # Each open model loads on its own: an older snapshot's load finishing after a newer one must not
+  # stop the newer catalog's use-check.
+  def test_a_same_kind_load_finishing_out_of_order_keeps_both_snapshots_usable
+    connection = connect
+    reader = PhComposerElements::Reader.new(connection, api)
+    newer = "00000000-0000-4000-8000-000000000052"
+    @broker.snapshot_id = newer
+    reader.load(%w[materials])
+    @broker.snapshot_id = FakeBroker::SNAPSHOT
+    reader.load(%w[materials])
+    selection = [{ "kind" => "materials", "record_id" => @broker.send(:row, 1)["record_id"], "record_revision" => 1 }]
+    [newer, FakeBroker::SNAPSHOT].each do |snapshot_id|
+      checked = reader.use_check(:snapshot_id => snapshot_id, :operation_id => SecureRandom.uuid,
+                                 :selections => selection, :library_id => FakeBroker::LIBRARY)
+      assert_equal "allowed", checked["decision"], snapshot_id
+    end
+    reader.clear
+    error = assert_raises(PhComposerElements::Refusal) do
+      reader.use_check(:snapshot_id => newer, :operation_id => SecureRandom.uuid, :selections => selection)
+    end
+    assert_equal "connection.changed", error.code
+  end
+
+  def test_a_cancelled_load_stops_at_its_next_request_and_publishes_nothing
+    connection = connect
+    reader = PhComposerElements::Reader.new(connection, api)
+    asked = 0
+    error = assert_raises(PhComposerElements::Refusal) do
+      reader.load(%w[materials], :cancelled => -> { (asked += 1) > 1 })
+    end
+    assert_equal "load.cancelled", error.code
+    assert_nil reader.last
+    assert_equal [0, nil], [@broker.requests.count { |request| request.path.include?("/snapshots/") },
+                            connection.diagnostic]
+  end
+
+  # PH-Composer asks on the main thread and refuses an answer later than five seconds.
+  def test_the_providers_use_answer_translates_the_selection_and_never_blocks_past_its_bound
+    connection = connect
+    reader = PhComposerElements::Reader.new(connection, api)
+    reader.load(%w[materials])
+    runtime = PhComposerElements::Runtime.new(:connection => connection, :reader => reader,
+                                              :host => PhComposerElements::Host.new(:timer => false))
+    record = @broker.send(:row, 1)["record_id"]
+    selection = [{ "kind" => "materials", "library_id" => FakeBroker::LIBRARY, "record_id" => record,
+                   "source_revision" => 1 }]
+    assert_equal "allowed", runtime.authorize_use(FakeBroker::SNAPSHOT, selection)
+    sent = @broker.requests.reverse.find { |request| request.path.end_with?("/use-check") }.json
+    assert_equal [{ "kind" => "materials", "record_id" => record, "record_revision" => 1 }], sent["selections"]
+    assert_match PhComposerElements::NativeApi::UUID, sent["operation_id"]
+
+    @broker.use_decision = "reload_required"
+    assert_equal "reload_required", runtime.authorize_use(FakeBroker::SNAPSHOT, selection)
+    foreign = [selection.first.merge("library_id" => "another-library")]
+    assert_equal "reload_required", runtime.authorize_use(FakeBroker::SNAPSHOT, foreign)
+    assert_equal "reload_required", runtime.authorize_use(FakeBroker::SNAPSHOT, selection + foreign)
+
+    @broker.override(%r{\APOST /libraries/.+/use-check\z}) do |_request, _query|
+      sleep PhComposerElements::Runtime::USE_SECONDS + 1
+      token_refusal(503, "library.unavailable")
+    end
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_equal "unavailable", runtime.authorize_use(FakeBroker::SNAPSHOT, selection)
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 4.5
+
+    @broker.override(%r{\APOST /libraries/.+/use-check\z}) { |_request, _query| token_refusal(401, "auth.revoked") }
+    assert_equal "reauthorization_required", runtime.authorize_use(FakeBroker::SNAPSHOT, selection)
   end
 
   def test_no_secret_reaches_any_surface_the_extension_writes

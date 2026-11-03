@@ -8,10 +8,11 @@ module PhComposerElements
   class Host
     POLL = 0.1
 
-    # Call on the main thread (PH-Composer calls the connection factory there).
-    def initialize
+    # Call on the main thread (PH-Composer calls the connection factory there). `timer: false` is
+    # for a host whose own polling calls `run_pending` (a test harness whose timers cannot repeat).
+    def initialize(timer: true)
       @queue = Queue.new
-      @timer = UI.start_timer(POLL, true) { drain }
+      @timer = timer ? UI.start_timer(POLL, true) { run_pending } : nil
     end
 
     # Any thread: runs the block on the main thread at the next tick.
@@ -39,9 +40,9 @@ module PhComposerElements
     end
     alias to_s inspect
 
-    private
-
-    def drain
+    # Main thread: runs every block deferred so far. The provider calls it before answering
+    # PH-Composer, so a status change a worker deferred is visible in the same tick.
+    def run_pending
       until @queue.empty?
         block = @queue.pop
         begin

@@ -4,3 +4,4 @@
 /build/
 *.rbz
 .DS_Store
+/_composer/

@@ -13,7 +13,8 @@ class FakeBroker
   Family = Struct.new(:connection_id, :generation, :access, :refresh, :revoked, keyword_init: true)
 
   attr_reader :service, :families, :revoked_tokens
-  attr_accessor :fetch, :rows
+  # `snapshot_id` is the current snapshot; a test that changes the Library sets a new one.
+  attr_accessor :fetch, :rows, :use_decision, :snapshot_id
 
   def initialize
     @mutex = Mutex.new
@@ -24,6 +25,8 @@ class FakeBroker
     @revoked_tokens = []
     @overrides = {}
     @fetch = "available"
+    @use_decision = "allowed"
+    @snapshot_id = SNAPSHOT
     @rows = { "materials" => (1..3).map { |n| row(n) }, "frames" => [], "glazings" => [row(9)] }
     @service = FakeService.new { |request| answer(request) }
   end
@@ -82,9 +85,10 @@ class FakeBroker
     when "POST /broker/revoke" then revoke(request.json["token"])
     when "GET /me" then authorized(request) { |family| me(family) }
     when %r{\AGET /libraries/#{LIBRARY}/manifest\z} then authorized(request) { manifest(request) }
-    when %r{\AGET /libraries/#{LIBRARY}/snapshots/#{SNAPSHOT}/(\w+)\z}
+    when %r{\AGET /libraries/#{LIBRARY}/snapshots/#{snapshot_id}/(\w+)\z}
       kind = Regexp.last_match(1)
       authorized(request) { page(kind, query) }
+    when "POST /libraries/#{LIBRARY}/use-check" then authorized(request) { |family| use_check(family, request.json) }
     else FakeService.json(404, error("library.not_found"))
     end
   end
@@ -166,13 +170,22 @@ class FakeBroker
   end
 
   def manifest(request)
-    etag = %("#{SNAPSHOT}-#{@rows.values.flatten.length}")
+    etag = %("#{snapshot_id}-#{@rows.values.flatten.length}")
     return [304, { "ETag" => etag }, ""] if request.headers["if-none-match"] == etag
 
     kinds = @rows.to_h { |kind, rows| [kind, { "wire_schema_version" => 1, "count" => rows.length, "bytes" => 1 }] }
-    FakeService.json(200, { "api_schema_version" => 1, "projection_schema_version" => 1, "snapshot_id" => SNAPSHOT,
+    FakeService.json(200, { "api_schema_version" => 1, "projection_schema_version" => 1, "snapshot_id" => snapshot_id,
                             "library_revision" => 3, "created_at" => "2026-11-02T00:00:00Z", "kinds" => kinds,
                             "excluded" => {}, "omitted_fields" => {} }, "ETag" => etag)
+  end
+
+  # The decision the test chose, for the published digest of what was asked.
+  def use_check(family, body)
+    digest = PhComposerElements::NativeApi.use_check_digest(:connection_id => family.connection_id,
+                                                            :snapshot_id => body["snapshot_id"],
+                                                            :selections => body["selections"])
+    FakeService.json(200, { "decision" => use_decision, "digest" => digest, "checked_at" => "2026-11-02T00:00:00Z",
+                            "valid_for_ms" => use_decision == "allowed" ? 5000 : 0 })
   end
 
   # Two rows a page, cursors naming the offset.
@@ -181,7 +194,7 @@ class FakeBroker
     offset = values["cursor"].to_s.empty? ? 0 : values["cursor"].delete_prefix("cu.k.").to_i
     rows = @rows.fetch(kind)
     following = offset + 2 < rows.length ? "cu.k.#{offset + 2}" : nil
-    FakeService.json(200, { "snapshot_id" => SNAPSHOT, "kind" => kind, "wire_schema_version" => 1,
+    FakeService.json(200, { "snapshot_id" => snapshot_id, "kind" => kind, "wire_schema_version" => 1,
                             "rows" => rows[offset, 2] || [], "next_cursor" => following })
   end
 

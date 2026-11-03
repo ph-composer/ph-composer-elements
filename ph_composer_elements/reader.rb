@@ -6,10 +6,13 @@ require_relative "native_api"
 
 module PhComposerElements
   # Loads a Library snapshot into memory: the manifest, then every page of each requested kind,
-  # checked before anything is handed on. A load is all or nothing; the last complete snapshot is
-  # kept in memory for the session (never on disk) and reused while the manifest's ETag still
-  # names it. The result is plain data shaped as PH-Composer's v1 rows plus the Batch-v2 transport
-  # (`snapshot` and `source_revisions`); converting it to PH-Composer's objects is the seam's job.
+  # checked before anything is handed on. A load is all or nothing; the last complete snapshot of
+  # each kind is kept in memory for the session (never on disk) and reused while the manifest's
+  # ETag still names it. PH-Composer loads one kind at a time and each open model loads on its own,
+  # so a use-check may name any snapshot this connection loaded for that kind, not only the latest:
+  # the reader remembers which (ids only, no rows) until it is cleared. The result is plain data shaped as
+  # PH-Composer's v1 rows plus the Batch-v2 transport (`snapshot` and `source_revisions`);
+  # converting it to PH-Composer's objects is the provider's job (provider.rb).
   #
   # Every request of one load or use-check is made on one connection: a reconnect part way through
   # refuses it as `connection.changed` (reload). The in-memory snapshot is dropped whenever the
@@ -21,11 +24,17 @@ module PhComposerElements
     ROW_LIMIT = 20_000
     BATCH_BYTES = 64 * 1024 * 1024
     ENDED = %w[library.paused library.gone].freeze
+    # How many (kind, snapshot) pairs a use-check can still name; the oldest are forgotten first.
+    LOADED_LIMIT = 256
+    # The worker's `cancelled` callable, read before each request and before publishing.
+    CANCEL = :ph_composer_elements_load_cancelled
 
     def initialize(connection, api)
       @connection = connection
       @api = api
       @last = nil
+      @snapshots = {}
+      @loaded = {}
       @generation = 0
       @mutex = Mutex.new
       connection.on_forget { clear }
@@ -41,15 +50,20 @@ module PhComposerElements
       @mutex.synchronize { @last }
     end
 
-    # Drops the snapshot; a load or use-check in progress then finishes as `connection.changed`.
+    # Drops every snapshot; a load or use-check in progress then finishes as `connection.changed`.
     def clear
       @mutex.synchronize do
         @generation += 1
         @last = nil
+        @snapshots = {}
+        @loaded = {}
       end
     end
 
-    def load(kinds)
+    # `cancelled`, when given, is asked before each request: a load PH-Composer cancelled stops at
+    # the next one and publishes nothing.
+    def load(kinds, cancelled: nil)
+      Thread.current[CANCEL] = cancelled
       kinds = Array(kinds)
       generation = @mutex.synchronize { @generation }
       refuse("library.kind_unavailable", nil) unless kinds.all? { |kind| NativeApi::KINDS.include?(kind) }
@@ -65,7 +79,7 @@ module PhComposerElements
         refuse(me["fetch"] == "paused" ? "library.paused" : "library.gone", pin[0])
       end
 
-      previous = last
+      previous = @mutex.synchronize { kept(kinds) }
       previous = nil unless previous && previous["connection_id"] == pin[0]
       manifest = on(pin) { |access, library| @api.manifest(access, library, :etag => previous && previous["etag"]) }
       if manifest == :unchanged && kinds.all? { |kind| previous["rows"].key?(kind) }
@@ -81,14 +95,20 @@ module PhComposerElements
     rescue NativeApi::ServiceRefusal => error
       clear if ENDED.include?(error.code)
       raise
+    ensure
+      Thread.current[CANCEL] = nil
     end
 
-    # The use-check for a selection from the last loaded snapshot; returns the service's decision.
-    def use_check(snapshot_id:, operation_id:, selections:)
-      snapshot, generation = @mutex.synchronize { [@last, @generation] }
-      refuse("connection.changed", nil) unless snapshot && snapshot["snapshot"]["id"] == snapshot_id
+    # The use-check for a selection from a snapshot this connection loaded for every kind in it, in
+    # that snapshot's Library (`library_id`, when given, must name it); returns the service's decision.
+    def use_check(snapshot_id:, operation_id:, selections:, library_id: nil)
+      kinds = Array(selections).map { |selection| selection.is_a?(Hash) ? selection["kind"] : nil }.uniq
+      pins, generation = @mutex.synchronize do
+        [kinds.map { |kind| @loaded["#{kind}/#{snapshot_id}"] }.uniq, @generation]
+      end
+      pin = pins.length == 1 ? pins.first : nil
+      refuse("connection.changed", nil) unless pin && (library_id.nil? || library_id == pin[1])
 
-      pin = [snapshot["connection_id"], snapshot["library_id"]]
       checked = on(pin) do |access, library, connection|
         @api.use_check(access, library, :connection_id => connection, :snapshot_id => snapshot_id,
                                         :operation_id => operation_id, :selections => selections)
@@ -103,16 +123,44 @@ module PhComposerElements
     # Keeps `snapshot` as the last one unless the reader was cleared since the load began (a
     # disconnect or a new connection while its last request was in flight).
     def publish(snapshot, generation, pin)
+      cancelled!
       current = @mutex.synchronize do
-        @last = snapshot if @generation == generation
+        if @generation == generation
+          @last = snapshot
+          snapshot["rows"].each_key do |kind|
+            @snapshots[kind] = snapshot
+            remember("#{kind}/#{snapshot['snapshot']['id']}", pin)
+          end
+        end
         @generation == generation
       end
       refuse("connection.changed", pin[0]) unless current
       snapshot
     end
 
+    # The one snapshot every kind in `kinds` was last loaded from, or nil. Compared by identity: a
+    # snapshot can be tens of megabytes.
+    def kept(kinds)
+      found = kinds.map { |kind| @snapshots[kind] }.uniq(&:object_id)
+      found.length == 1 ? found.first : nil
+    end
+
+    # Under the lock.
+    def remember(key, pin)
+      @loaded.delete(key)
+      @loaded[key] = pin.dup.freeze
+      @loaded.delete(@loaded.keys.first) while @loaded.length > LOADED_LIMIT
+    end
+
+    # Ends a cancelled load without telling the connection anything.
+    def cancelled!
+      check = Thread.current[CANCEL]
+      raise Refusal.new("load.cancelled", "The PH-Elements Library load was cancelled."), :cause => nil if check&.call
+    end
+
     # A request on the pinned connection and Library, or `connection.changed`.
     def on(pin)
+      cancelled!
       @connection.with_access do |access, library, connection|
         refuse("connection.changed", connection) unless [connection, library] == pin
         yield access, library, connection

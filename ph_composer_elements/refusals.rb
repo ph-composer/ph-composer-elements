@@ -4,11 +4,14 @@ module PhComposerElements
   # The service's refusal codes and what each means for PH-Composer: the connection's state (nil
   # when the connection itself is unaffected), the state of the Library load it interrupts, and
   # the code PH-Composer's diagnostics carry. PH-Composer keeps a provider's code only when it
-  # reads `library.*`, so every code handed to it is one of those; the service's text never is.
+  # reads `library.*` and the callback declares it, so every code handed to it is one of
+  # `DIAGNOSTICS`; the service's text never is.
   #
   # Connection states are PH-Composer's: disconnected, authorizing, connected,
-  # reauthorization_required, unavailable. `stale` is a load outcome (reload), not a connection
-  # state.
+  # reauthorization_required, unavailable. Only a refused credential or a refused sign-in moves a
+  # held connection. An offline service, a paused firm or a busy broker is a load outcome: PH-Composer
+  # starts a load only on a connected connection, so marking it unavailable would leave no way back
+  # but a new browser sign-in. `stale` is a load outcome (reload), not a connection state.
   module Refusals
     Outcome = Struct.new(:connection, :load, :diagnostic, keyword_init: true)
 
@@ -18,8 +21,8 @@ module PhComposerElements
                                :diagnostic => "library.not_connected").freeze
     STALE = Outcome.new(:connection => nil, :load => "stale", :diagnostic => "library.reload_required").freeze
 
-    def self.unavailable(diagnostic, connection = "unavailable")
-      Outcome.new(:connection => connection, :load => "unavailable", :diagnostic => diagnostic).freeze
+    def self.unavailable(diagnostic)
+      Outcome.new(:connection => nil, :load => "unavailable", :diagnostic => diagnostic).freeze
     end
 
     TABLE = {
@@ -57,12 +60,15 @@ module PhComposerElements
       "connection.reauthorization_required" => REAUTHORIZE,
       "connection.not_connected" => DISCONNECTED,
       "connection.changed" => STALE,
-      "library.kind_unavailable" => unavailable("library.kind_unavailable", nil),
-      "library.snapshot_inconsistent" => unavailable("library.snapshot_inconsistent", nil)
+      "library.kind_unavailable" => unavailable("library.kind_unavailable"),
+      "library.snapshot_inconsistent" => unavailable("library.snapshot_inconsistent")
     }.freeze
 
     # Any other code (an unknown service code, `http.<status>`) is the service being unavailable.
     FALLBACK = unavailable("library.service_unavailable")
+
+    # Every code a load can end with, for the provider's `refuses:` declaration.
+    DIAGNOSTICS = (TABLE.values + [FALLBACK]).map(&:diagnostic).uniq.sort.freeze
 
     def self.outcome(code)
       TABLE.fetch(code, FALLBACK)

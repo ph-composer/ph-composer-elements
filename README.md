@@ -5,9 +5,9 @@ to a company Library in PH-Elements, BLDGTYP's hosted Catalog of Materials, Wind
 Window Glazing. PH-Composer stays free and usable without it.
 
 **Status: in development, private, not released.** It needs a PH-Composer build with the hosted
-Library connection seam (Library provider contract version 2), which is under review in
-PH-Composer. Until that ships, the extension loads, registers nothing and prints one line to
-the Ruby Console.
+Library connection seam (Library provider contract version 2, on PH-Composer's `main` since
+2026-11-02). With an older PH-Composer, the extension loads, registers nothing and prints one
+line to the Ruby Console. It has not yet been checked on a SketchUp host.
 
 ## What it does
 
@@ -25,8 +25,9 @@ Copies already imported into a model are PH-Composer's and stay in the SKP, conn
 
 ## Offline behavior
 
-Without a network connection the Library shows as unavailable; nothing in the model changes and
-imported copies keep working. The extension keeps no copy of Library rows on disk: rows live in
+Without a network connection a Library load fails as unavailable and the last loaded rows stay
+on screen as stale; the connection itself stays, so the next load works once the network is
+back. Nothing in the model changes and imported copies keep working. The extension keeps no copy of Library rows on disk: rows live in
 memory for the SketchUp session only. Reconnecting is needed when the connection is revoked,
 passes its 30-day limit or goes unused for seven days.
 
@@ -70,14 +71,22 @@ Clear it with an empty string. Any other host is refused.
 ```sh
 make ci     # syntax, rubocop (after `bundle install`), the console-output check and the tests
 make test   # tests only; needs no bundler
+make composer COMPOSER=../ph-composer-skp   # the connector inside PH-Composer's own code
 ```
+
+`make composer` runs `tests/composer/` on PH-Composer's SketchUp stub and its real Library seam,
+connection manager, load polling, admission, use check and copy, from a ph-composer-skp checkout.
+PH-Composer is AGPL and is never copied into this repository; CI checks out the pinned commit.
 
 `make integration` runs the connector's whole flow headlessly against a local PH-Elements stack
 (the API and the web dev server), confirming the consent through the browser routes with a
-synthetic persona's dev session. See `tests/integration/local_stack.rb` for the setup. It is not
-part of `make ci` and does not replace a SketchUp host check.
+synthetic persona's dev session. See `tests/integration/local_stack.rb` for the setup.
+`make integration-composer COMPOSER=../ph-composer-skp` runs the same stack through PH-Composer's
+commands: Connect, each kind's load, a Material copy with its use check, and Disconnect
+(`tests/integration/composer_stack.rb`). Neither is part of `make ci`, and neither replaces a
+SketchUp host check.
 
-CI runs `make ci` on Ruby 2.7.2 (SketchUp 2023, the floor) and 3.2.2. The extension uses the
+CI runs `make ci` and `make composer` on Ruby 2.7.2 (SketchUp 2023, the floor) and 3.2.2. The extension uses the
 Ruby standard library and SketchUp's API only; rubocop is the one developer dependency. Tests
 use synthetic data only.
 

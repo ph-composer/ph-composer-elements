@@ -33,3 +33,28 @@ jobs:
 
       - name: make ci
         run: make ci RUBY=$(which ruby)
+
+  composer:
+    name: make composer (Ruby ${{ matrix.ruby-version }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby-version: ["2.7.2", "3.2.2"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # PH-Composer (AGPL, public) at the commit the seam was built against; checked out, never vendored.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ph-composer/ph-composer-skp
+          ref: 0a5a7a339bc31215bc05c925c724d184a3b0cdcd
+          path: _composer
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1.335.0
+        with:
+          ruby-version: ${{ matrix.ruby-version }}
+
+      - name: make composer
+        run: make composer RUBY=$(which ruby) COMPOSER=_composer

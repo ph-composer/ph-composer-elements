@@ -9,6 +9,7 @@ AllCops:
     - "_private/**/*"
     - "vendor/**/*"
     - "build/**/*"
+    - "_composer/**/*"
 
 Style/FrozenStringLiteralComment:
   Enabled: true

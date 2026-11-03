@@ -57,6 +57,7 @@ module PhComposerElements
       "credential.write_failed" => REAUTHORIZE,
       "credential.read_failed" => REAUTHORIZE,
       "credential.spent" => REAUTHORIZE,
+      "credential.issuer_mismatch" => REAUTHORIZE,
       "connection.reauthorization_required" => REAUTHORIZE,
       "connection.not_connected" => DISCONNECTED,
       "connection.changed" => STALE,

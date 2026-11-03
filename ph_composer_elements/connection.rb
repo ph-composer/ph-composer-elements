@@ -263,6 +263,10 @@ module PhComposerElements
       current!(attempt) { @pairing = started["pairing_display"] }
       notify
       @host.defer do
+        # Main thread, later: a Disconnect or a newer Connect since the transaction was made
+        # abandons this attempt, and its consent page must not open.
+        next waiting.close unless @mutex.synchronize { attempt == @attempt }
+
         @browser.call(launch)
       rescue StandardError
         waiting.close

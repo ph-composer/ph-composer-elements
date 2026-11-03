@@ -52,7 +52,8 @@ module PhComposerElements
         made = host_factory.call
         connection = Connection.new(:config => config, :api => api, :settings => settings, :host => made,
                                     :changed => context.changed,
-                                    :credentials => Credentials.new(context.credentials, context.provider_kind))
+                                    :credentials => Credentials.new(context.credentials, context.provider_kind,
+                                                                    :issuer => config.issuer))
         @runtime = Runtime.new(:connection => connection, :reader => Reader.new(connection, api), :host => made)
         connection
       end

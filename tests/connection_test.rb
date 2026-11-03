@@ -400,6 +400,42 @@ class ConnectionTest < ConnectorTest
     assert_equal 2, @broker.live.first.generation
   end
 
+  # A changed origin never receives a credential another issuer minted: the restart asks for a new
+  # sign-in and sends nothing.
+  def test_a_credential_minted_by_another_issuer_is_never_sent
+    connect
+    @broker.requests
+    other = PhComposerElements::Connection.new(
+      :config => @broker.config, :api => api, :settings => @settings,
+      :credentials => PhComposerElements::Credentials.new(@store, PROVIDER,
+                                                          :issuer => "http://127.0.0.1:9/api/native/v1/broker"),
+      :clock => -> { @now }, :browser => ->(url) { @opened << url }
+    )
+    assert_equal "reauthorization_required", other.status["state"]
+    @now += 400
+    assert_raises(PhComposerElements::Refusal) { other.with_access { nil } }
+    refute(@broker.requests.any? { |request| request.path.end_with?("/broker/token") })
+  end
+
+  # A Disconnect after the transaction was made, before its launch ran, keeps the page closed.
+  def test_a_disconnect_before_the_queued_launch_runs_keeps_the_consent_page_closed
+    created = Queue.new
+    gated = Class.new(SimpleDelegator) do
+      define_method(:create_transaction) do |**options|
+        __getobj__.create_transaction(**options).tap { created << true }
+      end
+    end.new(api)
+    connection = build(gated)
+    connection.connect
+    created.pop
+    sleep 0.2 # the worker queues the launch; no timer has run it yet
+    connection.disconnect
+    drive(1) { true }
+    5.times { UI.run_timers }
+    assert_empty @opened
+    assert_equal "disconnected", connection.status["state"]
+  end
+
   def test_a_spent_credential_the_store_cannot_mark_or_erase_is_not_found_after_a_restart
     connection = connect
     @now += 400
@@ -774,7 +810,7 @@ class ConnectionTest < ConnectorTest
   def build(client = api)
     PhComposerElements::Connection.new(
       :config => @broker.config, :api => client, :settings => @settings,
-      :credentials => PhComposerElements::Credentials.new(@store, PROVIDER),
+      :credentials => PhComposerElements::Credentials.new(@store, PROVIDER, :issuer => @broker.config.issuer),
       :changed => lambda {
         @changed_threads << Thread.current
         @changes += 1

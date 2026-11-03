@@ -619,6 +619,29 @@ class ConnectionTest < ConnectorTest
     assert_equal "connection.changed", error.code
   end
 
+  # Each open model loads on its own: an older snapshot's load finishing after a newer one must not
+  # stop the newer catalog's use-check.
+  def test_a_same_kind_load_finishing_out_of_order_keeps_both_snapshots_usable
+    connection = connect
+    reader = PhComposerElements::Reader.new(connection, api)
+    newer = "00000000-0000-4000-8000-000000000052"
+    @broker.snapshot_id = newer
+    reader.load(%w[materials])
+    @broker.snapshot_id = FakeBroker::SNAPSHOT
+    reader.load(%w[materials])
+    selection = [{ "kind" => "materials", "record_id" => @broker.send(:row, 1)["record_id"], "record_revision" => 1 }]
+    [newer, FakeBroker::SNAPSHOT].each do |snapshot_id|
+      checked = reader.use_check(:snapshot_id => snapshot_id, :operation_id => SecureRandom.uuid,
+                                 :selections => selection, :library_id => FakeBroker::LIBRARY)
+      assert_equal "allowed", checked["decision"], snapshot_id
+    end
+    reader.clear
+    error = assert_raises(PhComposerElements::Refusal) do
+      reader.use_check(:snapshot_id => newer, :operation_id => SecureRandom.uuid, :selections => selection)
+    end
+    assert_equal "connection.changed", error.code
+  end
+
   def test_a_cancelled_load_stops_at_its_next_request_and_publishes_nothing
     connection = connect
     reader = PhComposerElements::Reader.new(connection, api)

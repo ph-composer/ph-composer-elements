@@ -7,9 +7,10 @@ require_relative "native_api"
 module PhComposerElements
   # Loads a Library snapshot into memory: the manifest, then every page of each requested kind,
   # checked before anything is handed on. A load is all or nothing; the last complete snapshot of
-  # each kind is kept in memory for the session (never on disk), reused while the manifest's ETag
-  # still names it, and is what a use-check of that kind is checked against. PH-Composer loads one
-  # kind at a time, so the kinds may hold different snapshots. The result is plain data shaped as
+  # each kind is kept in memory for the session (never on disk) and reused while the manifest's
+  # ETag still names it. PH-Composer loads one kind at a time and each open model loads on its own,
+  # so a use-check may name any snapshot this connection loaded for that kind, not only the latest:
+  # the reader remembers which (ids only, no rows) until it is cleared. The result is plain data shaped as
   # PH-Composer's v1 rows plus the Batch-v2 transport (`snapshot` and `source_revisions`);
   # converting it to PH-Composer's objects is the provider's job (provider.rb).
   #
@@ -23,6 +24,8 @@ module PhComposerElements
     ROW_LIMIT = 20_000
     BATCH_BYTES = 64 * 1024 * 1024
     ENDED = %w[library.paused library.gone].freeze
+    # How many (kind, snapshot) pairs a use-check can still name; the oldest are forgotten first.
+    LOADED_LIMIT = 256
     # The worker's `cancelled` callable, read before each request and before publishing.
     CANCEL = :ph_composer_elements_load_cancelled
 
@@ -31,6 +34,7 @@ module PhComposerElements
       @api = api
       @last = nil
       @snapshots = {}
+      @loaded = {}
       @generation = 0
       @mutex = Mutex.new
       connection.on_forget { clear }
@@ -52,6 +56,7 @@ module PhComposerElements
         @generation += 1
         @last = nil
         @snapshots = {}
+        @loaded = {}
       end
     end
 
@@ -94,15 +99,16 @@ module PhComposerElements
       Thread.current[CANCEL] = nil
     end
 
-    # The use-check for a selection from the snapshot its kinds were last loaded from, in that
-    # snapshot's Library (`library_id`, when given, must name it); returns the service's decision.
+    # The use-check for a selection from a snapshot this connection loaded for every kind in it, in
+    # that snapshot's Library (`library_id`, when given, must name it); returns the service's decision.
     def use_check(snapshot_id:, operation_id:, selections:, library_id: nil)
       kinds = Array(selections).map { |selection| selection.is_a?(Hash) ? selection["kind"] : nil }.uniq
-      snapshot, generation = @mutex.synchronize { [kept(kinds), @generation] }
-      refuse("connection.changed", nil) unless snapshot && snapshot["snapshot"]["id"] == snapshot_id &&
-                                               (library_id.nil? || library_id == snapshot["library_id"])
+      pins, generation = @mutex.synchronize do
+        [kinds.map { |kind| @loaded["#{kind}/#{snapshot_id}"] }.uniq, @generation]
+      end
+      pin = pins.length == 1 ? pins.first : nil
+      refuse("connection.changed", nil) unless pin && (library_id.nil? || library_id == pin[1])
 
-      pin = [snapshot["connection_id"], snapshot["library_id"]]
       checked = on(pin) do |access, library, connection|
         @api.use_check(access, library, :connection_id => connection, :snapshot_id => snapshot_id,
                                         :operation_id => operation_id, :selections => selections)
@@ -121,7 +127,10 @@ module PhComposerElements
       current = @mutex.synchronize do
         if @generation == generation
           @last = snapshot
-          snapshot["rows"].each_key { |kind| @snapshots[kind] = snapshot }
+          snapshot["rows"].each_key do |kind|
+            @snapshots[kind] = snapshot
+            remember("#{kind}/#{snapshot['snapshot']['id']}", pin)
+          end
         end
         @generation == generation
       end
@@ -134,6 +143,13 @@ module PhComposerElements
     def kept(kinds)
       found = kinds.map { |kind| @snapshots[kind] }.uniq(&:object_id)
       found.length == 1 ? found.first : nil
+    end
+
+    # Under the lock.
+    def remember(key, pin)
+      @loaded.delete(key)
+      @loaded[key] = pin.dup.freeze
+      @loaded.delete(@loaded.keys.first) while @loaded.length > LOADED_LIMIT
     end
 
     # Ends a cancelled load without telling the connection anything.

@@ -7,7 +7,7 @@ credential.
 | File | Use |
 | --- | --- |
 | `host_helpers.rb` | `PhElementsHost`: load into SketchUp through PH-Composer's host bridge; Library loads, catalog summaries, copies (create, keep-local, use-library), the connection rows with the pairing code, the stored credential's state, consent capture, a held replacement write for the forced-quit check, and an in-process offline switch |
-| `rewrite_check.rb` | The deployed `/api/*` rewrite check: one real consent, the manifest through the static site and the direct API origin, header comparisons, then a disconnect that waits for its revoke |
+| `rewrite_check.rb` | The deployed `/api/*` rewrite check: one real consent, the manifest through the static site and the direct API origin, header comparisons, then a disconnect that waits for its revoke and reports how it ended |
 
 ## Recipes
 
@@ -36,8 +36,9 @@ shell when the marker appears. A bridge poll blocks while the connection lock is
 file instead:
 
 ```sh
-uv run tools/hostkit/host_bridge.py eval "PhElementsHost.hold_replacement_write!('/tmp/b8-held'); PhElementsHost.load('materials')"
-until [ -f /tmp/b8-held ]; do sleep 0.2; done; pkill -9 -x SketchUp
+marker=$(mktemp -u /tmp/b8-held.XXXXXX)   # a fresh path, so a leftover marker cannot trigger the kill
+uv run tools/hostkit/host_bridge.py eval "PhElementsHost.hold_replacement_write!('$marker'); PhElementsHost.load('materials')"
+until [ -f "$marker" ]; do sleep 0.2; done; pkill -9 -x SketchUp
 ```
 
 The next launch should read the spent marker (`PhElementsHost.credential_state` is `credential.spent`).

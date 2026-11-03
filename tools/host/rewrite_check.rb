@@ -7,6 +7,7 @@
 #
 #   ruby -Itests tools/host/rewrite_check.rb    # then Allow in the browser within 120 s
 CONNECTOR = File.expand_path("../..", __dir__)
+require "delegate"
 require "json"
 require "net/http"
 require "#{CONNECTOR}/tests/support/sketchup_stub"
@@ -41,6 +42,16 @@ end
 settings = PhComposerElements::Settings.new
 config = PhComposerElements::Config.load(settings)
 api = PhComposerElements::NativeApi.new(config, PhComposerElements::Http.new(config))
+# Records how the background revoke ended, so the script waits for it and reports it.
+revoked = Queue.new
+api = Class.new(SimpleDelegator) do
+  define_method(:revoke) do |token|
+    __getobj__.revoke(token).tap { revoked << "ok" }
+  rescue StandardError => e
+    revoked << e.class.name
+    raise
+  end
+end.new(api)
 changes = 0
 connection = PhComposerElements::Connection.new(
   :config => config, :api => api, :settings => settings,
@@ -97,12 +108,13 @@ begin
 ensure
   connection.disconnect
   drive(15) { connection.status["state"] == "disconnected" }
-  # The revoke runs in the background; exiting at once can lose it (ph-composer-elements#10).
-  settle = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
-  until Process.clock_gettime(Process::CLOCK_MONOTONIC) > settle
+  # The revoke runs in the background; exiting before it ends can lose it (ph-composer-elements#10).
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 30
+  until !revoked.empty? || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
     UI.run_timers
     sleep 0.05
   end
+  receipt["revoke"] = revoked.empty? ? "timeout" : revoked.pop
   receipt["after_disconnect"] = connection.status["state"]
   puts JSON.pretty_generate(receipt)
 end

@@ -417,23 +417,46 @@ class ConnectionTest < ConnectorTest
     refute(@broker.requests.any? { |request| request.path.end_with?("/broker/token") })
   end
 
-  # A Disconnect after the transaction was made, before its launch ran, keeps the page closed.
+  # A Disconnect after the launch was queued, before it ran, keeps the page closed. The host runs
+  # nothing until the test says so, and counts what the worker queues: the code's notification,
+  # then the launch.
   def test_a_disconnect_before_the_queued_launch_runs_keeps_the_consent_page_closed
-    created = Queue.new
-    gated = Class.new(SimpleDelegator) do
-      define_method(:create_transaction) do |**options|
-        __getobj__.create_transaction(**options).tap { created << true }
-      end
-    end.new(api)
-    connection = build(gated)
+    queued = Queue.new
+    host = Class.new(PhComposerElements::Host) do
+      define_method(:defer) { |&block| super(&block).tap { queued << true } }
+    end.new(:timer => false)
+    connection = build(:host => host)
     connection.connect
-    created.pop
-    sleep 0.2 # the worker queues the launch; no timer has run it yet
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+    until queued.size >= 2
+      flunk "the launch was never queued" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      sleep 0.01
+    end
     connection.disconnect
-    drive(1) { true }
-    5.times { UI.run_timers }
+    host.run_pending
     assert_empty @opened
     assert_equal "disconnected", connection.status["state"]
+  end
+
+  # An item stored before credentials named their issuer is never sent: it reads as a mismatch,
+  # the restart asks for a new sign-in, and neither a load nor Disconnect sends it.
+  def test_a_credential_stored_without_an_issuer_is_never_sent
+    legacy = "phe_rt.legacy-#{SecureRandom.hex(16)}"
+    @store.items[[PROVIDER, "legacy-connection"]] =
+      JSON.generate({ "v" => 1, "refresh_token" => legacy, "library_id" => FakeBroker::LIBRARY }).b
+    @settings.write("connection_id", "legacy-connection")
+    error = assert_raises(PhComposerElements::Refusal) do
+      PhComposerElements::Credentials.new(@store, PROVIDER, :issuer => @broker.config.issuer)
+                                     .read("legacy-connection")
+    end
+    assert_equal "credential.issuer_mismatch", error.code
+    connection = build
+    assert_equal "reauthorization_required", connection.status["state"]
+    @now += 400
+    assert_raises(PhComposerElements::Refusal) { connection.with_access { nil } }
+    connection.disconnect
+    drive(1) { true }
+    refute(@broker.requests.any? { |request| request.body.to_s.include?(legacy) })
   end
 
   def test_a_spent_credential_the_store_cannot_mark_or_erase_is_not_found_after_a_restart
@@ -807,9 +830,9 @@ class ConnectionTest < ConnectorTest
     @api ||= PhComposerElements::NativeApi.new(@broker.config, PhComposerElements::Http.new(@broker.config))
   end
 
-  def build(client = api)
+  def build(client = api, host: nil)
     PhComposerElements::Connection.new(
-      :config => @broker.config, :api => client, :settings => @settings,
+      :config => @broker.config, :api => client, :settings => @settings, :host => host,
       :credentials => PhComposerElements::Credentials.new(@store, PROVIDER, :issuer => @broker.config.issuer),
       :changed => lambda {
         @changed_threads << Thread.current

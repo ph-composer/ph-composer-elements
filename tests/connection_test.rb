@@ -661,6 +661,27 @@ class ConnectionTest < ConnectorTest
     assert_equal ["https://example.test/a"], row["datasheet_links"]
   end
 
+  def test_the_byte_budget_is_composers_batch_size_exactly
+    [[2, 3], [], [2]].each do |nameless|
+      @broker.rows["frames"] = [2, 3, 4].map do |n|
+        @broker.send(:row, n, "frames", **(nameless.include?(n) ? { :name => "" } : {}))
+      end
+      reader = PhComposerElements::Reader.new(connect, api)
+      kept = reader.load(%w[frames])
+      size = JSON.generate({ "rows" => kept["rows"]["frames"], "warnings" => kept["warnings"]["frames"],
+                             "unavailable" => [], "freshness" => {} }).bytesize
+      [[size, nil], [size - 1, "library.limit"]].each do |limit, refused|
+        reader = PhComposerElements::Reader.new(connect, api)
+        reader.define_singleton_method(:batch_bytes) { limit }
+        if refused
+          assert_equal refused, assert_raises(PhComposerElements::Refusal) { reader.load(%w[frames]) }.code
+        else
+          assert_equal kept["rows"]["frames"].length, reader.load(%w[frames])["rows"]["frames"].length
+        end
+      end
+    end
+  end
+
   def test_the_row_limit_counts_the_rows_kept_not_the_rows_served
     @broker.rows["frames"] = [@broker.send(:row, 2, "frames", :name => ""), @broker.send(:row, 3, "frames")]
     reader = PhComposerElements::Reader.new(connect, api)

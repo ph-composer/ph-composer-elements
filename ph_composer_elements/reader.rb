@@ -218,17 +218,18 @@ module PhComposerElements
           served += 1
           mapped = Mapping.composer_row(kind, row["wire"])
           if Mapping.nameless?(mapped)
-            warnings << { "code" => Mapping::NAMELESS, "kind" => kind, "library_id" => library_id,
-                          "record_id" => record }
-            added = warnings.last
+            list = warnings
+            entry = { "code" => Mapping::NAMELESS, "kind" => kind, "library_id" => library_id, "record_id" => record }
           else
             revisions["#{kind}/#{library_id}/#{record}"] = row["record_revision"]
-            rows << { "library_id" => library_id, "library_name" => library_name, "record_id" => record,
+            list = rows
+            entry = { "library_id" => library_id, "library_name" => library_name, "record_id" => record,
                       "wire_schema_version" => Mapping::COMPOSER_WIRE_VERSION, "snapshot" => mapped }
-            added = rows.last
           end
-          # Composer budgets each kind's Batch; refuse as soon as this one is over it.
-          bytes += JSON.generate(added).bytesize + 1
+          # Composer budgets each kind's Batch (`JSON.generate(batch.to_h)`); refuse as soon as this one
+          # is over it. A comma separates an entry from the one before it in its array.
+          bytes += JSON.generate(entry).bytesize + (list.empty? ? 0 : 1)
+          list << entry
           refuse("library.limit", pin[0]) if bytes > batch_bytes || rows.length > row_limit
         end
         inconsistent!(pin) if served > count

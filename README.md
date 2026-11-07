@@ -16,6 +16,12 @@ line to the Ruby Console. It has not yet been checked on a SketchUp host.
   `127.0.0.1`. SketchUp never sees your password, your Google account or your second factor.
 - **Read.** Loads your firm's Materials, Frames and Glazings into PH-Composer's Library for the
   SketchUp session. The connection is read-only: it cannot change anything in PH-Elements.
+  PH-Elements serves every saved record (its native API version 2); the extension maps each one
+  to PH-Composer's fields and leaves out a record PH-Composer cannot accept, such as one with no
+  name. A PH-Composer build with the skipped-rows view
+  ([ph-composer-skp#379](https://github.com/ph-composer/ph-composer-skp/issues/379)) lists each
+  one in the Libraries view by record ID with the reason; an older build drops it with one
+  general note.
 - **Check before use.** Before PH-Composer copies a Library record into a model, the extension
   asks PH-Elements whether that record is still current and the connection still allowed.
 - **Disconnect.** Revokes the connection at PH-Elements and erases the local credential.

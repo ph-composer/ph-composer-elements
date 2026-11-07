@@ -27,7 +27,7 @@ class FakeBroker
     @fetch = "available"
     @use_decision = "allowed"
     @snapshot_id = SNAPSHOT
-    @rows = { "materials" => (1..3).map { |n| row(n) }, "frames" => [], "glazings" => [row(9)] }
+    @rows = { "materials" => (1..3).map { |n| row(n) }, "frames" => [], "glazings" => [row(9, "glazings")] }
     @service = FakeService.new { |request| answer(request) }
   end
 
@@ -36,7 +36,7 @@ class FakeBroker
   end
 
   def issuer
-    "#{service.origin}/api/native/v1/broker"
+    "#{service.origin}/api/native/v2/broker"
   end
 
   def close
@@ -70,7 +70,7 @@ class FakeBroker
   private
 
   def answer(request)
-    path, query = request.path.delete_prefix("/api/native/v1").split("?", 2)
+    path, query = request.path.delete_prefix("/api/native/v2").split("?", 2)
     route = "#{request.method} #{path}"
     override = @overrides.find { |pattern, _| pattern.is_a?(Regexp) ? pattern.match?(route) : pattern == route }
     return override[1].call(request, query) if override
@@ -173,10 +173,10 @@ class FakeBroker
     etag = %("#{snapshot_id}-#{@rows.values.flatten.length}")
     return [304, { "ETag" => etag }, ""] if request.headers["if-none-match"] == etag
 
-    kinds = @rows.to_h { |kind, rows| [kind, { "wire_schema_version" => 1, "count" => rows.length, "bytes" => 1 }] }
-    FakeService.json(200, { "api_schema_version" => 1, "projection_schema_version" => 1, "snapshot_id" => snapshot_id,
-                            "library_revision" => 3, "created_at" => "2026-11-02T00:00:00Z", "kinds" => kinds,
-                            "excluded" => {}, "omitted_fields" => {} }, "ETag" => etag)
+    kinds = @rows.to_h { |kind, rows| [kind, { "wire_schema_version" => 2, "count" => rows.length, "bytes" => 1 }] }
+    FakeService.json(200, { "api_schema_version" => 2, "projection_schema_version" => 2, "snapshot_id" => snapshot_id,
+                            "library_revision" => 3, "created_at" => "2026-11-02T00:00:00Z", "kinds" => kinds },
+                     "ETag" => etag)
   end
 
   # The decision the test chose, for the published digest of what was asked.
@@ -194,12 +194,25 @@ class FakeBroker
     offset = values["cursor"].to_s.empty? ? 0 : values["cursor"].delete_prefix("cu.k.").to_i
     rows = @rows.fetch(kind)
     following = offset + 2 < rows.length ? "cu.k.#{offset + 2}" : nil
-    FakeService.json(200, { "snapshot_id" => snapshot_id, "kind" => kind, "wire_schema_version" => 1,
+    FakeService.json(200, { "snapshot_id" => snapshot_id, "kind" => kind, "wire_schema_version" => 2,
                             "rows" => rows[offset, 2] || [], "next_cursor" => following })
   end
 
-  def row(number)
+  # A version 2 row: every property present, as the service writes it.
+  def row(number, kind = "materials", **values)
     id = format("00000000-0000-4000-8000-%012d", number)
-    { "record_id" => id, "record_revision" => number, "wire" => { "id" => id, "name" => "Synthetic #{number}" } }
+    wire = { "id" => id, "name" => "Synthetic #{number}", "comments" => "", "source" => "", "color" => "#ffffff",
+             "external_links" => [] }.merge(KIND_FIELDS.fetch(kind)).merge(values.transform_keys(&:to_s))
+    { "record_id" => id, "record_revision" => number, "wire" => wire }
   end
+
+  KIND_FIELDS = {
+    "materials" => { "material_type" => "insulation", "conductivity_w_mk" => 0.04, "density_kg_m3" => 30.0,
+                     "specific_heat_j_kgk" => 1000.0, "emissivity" => nil, "air_permeance_l_s_m2_at_75pa" => nil,
+                     "vapor_diffusion_resistance_mu" => nil, "vapor_sd_equivalent_m" => nil },
+    "frames" => { "manufacturer" => "", "brand" => "", "prefix" => "", "use" => "", "operation" => "",
+                  "location" => "", "mull_type" => "", "material" => "", "suffix" => "", "width_m" => 0.1,
+                  "uf_w_m2k" => 0.9, "psi_g_w_mk" => 0.03, "psi_install_w_mk" => nil },
+    "glazings" => { "manufacturer" => "", "brand" => "", "suffix" => "", "ug_w_m2k" => 0.6, "g_value" => 0.5 }
+  }.freeze
 end

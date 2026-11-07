@@ -10,7 +10,7 @@ module PhComposerElements
   class Config
     PRODUCTION_ORIGIN = "https://elements.bldgtyp.com"
     CLIENT_ID = "ph-composer-elements"
-    NATIVE_PREFIX = "/api/native/v1"
+    NATIVE_PREFIX = "/api/native/v2"
     CALLBACK_PATH = "/ph-elements/callback"
     SCOPE = "library.read"
     LOOPBACK_HOSTS = %w[localhost 127.0.0.1].freeze

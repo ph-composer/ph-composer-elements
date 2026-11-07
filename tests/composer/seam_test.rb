@@ -142,7 +142,7 @@ class ComposerSeamTest < PhComposerTestCase
     connect
     page = load("materials")
     assert_equal ["ready", 3], [page.fetch("state"), page.fetch("total")], page.inspect
-    assert_equal({ "id" => FakeBroker::SNAPSHOT, "library_revision" => 3, "projection_schema_version" => 1 },
+    assert_equal({ "id" => FakeBroker::SNAPSHOT, "library_revision" => 3, "projection_schema_version" => 2 },
                  page.fetch("snapshot"))
     assert_equal "Synthetic Library", page.fetch("rows").first.fetch("library_name")
     assert_equal ["ready", 0], load("frames").values_at("state", "total")
@@ -309,5 +309,24 @@ class ComposerSeamTest < PhComposerTestCase
     @broker.close
     assert_equal "disconnected", lifecycle("remove").dig("value", "state")
     assert_empty PhComposer::Library::Connection::CredentialStore.backend.items
+  end
+
+  def test_version_2_rows_are_admitted_whole_and_a_nameless_frame_is_reported_by_code
+    @broker.rows["frames"] = [@broker.send(:row, 2, "frames", :name => ""),
+                              @broker.send(:row, 3, "frames", :location => "Head")]
+    kinds = PhComposer::Registry.current.library_kinds.values.map(&:adapter)
+    assert_equal [PhComposerElements::Mapping::COMPOSER_WIRE_VERSION],
+                 kinds.select { |adapter| %w[materials frames glazings].include?(adapter.wire_kind) }
+                      .map(&:wire_version).uniq, "the version the mapping writes is the one PH-Composer reads"
+    connect
+    materials = load("materials")
+    assert_equal [3, []], [materials.fetch("rows").length, materials.fetch("warnings")],
+                 "mapped rows carry exactly PH-Composer's wire fields"
+    frames = load("frames")
+    nameless, named = @broker.rows["frames"].map { |row| row["record_id"] }
+    assert_equal [named], frames.fetch("rows").map { |row| row.fetch("record_id") }
+    assert_equal "Head", frames.fetch("rows").first.dig("snapshot", "position")
+    assert_equal [{ "code" => "library.row_required_invalid", "kind" => "frames",
+                    "library_id" => FakeBroker::LIBRARY, "record_id" => nameless }], frames.fetch("warnings")
   end
 end

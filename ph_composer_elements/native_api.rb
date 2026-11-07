@@ -4,11 +4,12 @@ require "json"
 require "digest"
 require "uri"
 require_relative "refusal"
+require_relative "mapping"
 require_relative "http"
 require_relative "secure"
 
 module PhComposerElements
-  # The service's native routes (`/api/native/v1`): the broker's transaction, token and revoke
+  # The service's native routes (`/api/native/v2`): the broker's transaction, token and revoke
   # routes and the Library reads. Every answer is checked against the published shape before any
   # field is used, and a refusal is raised as a ServiceRefusal carrying the service's code only.
   # Credentials go in as arguments and come back in Tokens; this class keeps none of them.
@@ -120,7 +121,7 @@ module PhComposerElements
 
       body = expect(response, 200)
       kinds = body["kinds"]
-      valid = body["api_schema_version"] == 1 && uuid?(body["snapshot_id"]) && count?(body["library_revision"], 0) &&
+      valid = body["api_schema_version"] == 2 && uuid?(body["snapshot_id"]) && count?(body["library_revision"], 0) &&
               count?(body["projection_schema_version"], 1) && kinds.is_a?(Hash) && response.etag &&
               kinds.all? { |kind, summary| KINDS.include?(kind) && summary?(summary) }
       malformed! unless valid
@@ -139,7 +140,8 @@ module PhComposerElements
       body = expect(@http.get(path, :bearer => bearer(access), :max_bytes => PAGE_BYTES), 200)
       rows = body["rows"]
       following = body["next_cursor"]
-      valid = body["snapshot_id"] == snapshot_id && body["kind"] == kind && count?(body["wire_schema_version"], 1) &&
+      valid = body["snapshot_id"] == snapshot_id && body["kind"] == kind &&
+              body["wire_schema_version"] == Mapping::SERVICE_WIRE_VERSION &&
               rows.is_a?(Array) && rows.length <= limit && rows.all? { |row| row?(row) } &&
               (following.nil? || (following.is_a?(String) && CURSOR.match?(following)))
       malformed! unless valid
@@ -248,7 +250,7 @@ module PhComposerElements
 
     def summary?(summary)
       summary.is_a?(Hash) && count?(summary["count"], 0) && count?(summary["bytes"], 0) &&
-        count?(summary["wire_schema_version"], 1)
+        summary["wire_schema_version"] == Mapping::SERVICE_WIRE_VERSION
     end
 
     def row?(row)

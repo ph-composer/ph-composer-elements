@@ -408,7 +408,7 @@ class ConnectionTest < ConnectorTest
     other = PhComposerElements::Connection.new(
       :config => @broker.config, :api => api, :settings => @settings,
       :credentials => PhComposerElements::Credentials.new(@store, PROVIDER,
-                                                          :issuer => "http://127.0.0.1:9/api/native/v1/broker"),
+                                                          :issuer => "http://127.0.0.1:9/api/native/v2/broker"),
       :clock => -> { @now }, :browser => ->(url) { @opened << url }
     )
     assert_equal "reauthorization_required", other.status["state"]
@@ -609,7 +609,7 @@ class ConnectionTest < ConnectorTest
     assert_equal %w[library_id library_name record_id wire_schema_version snapshot], row.keys
     assert_equal "Synthetic Library", row["library_name"]
     assert_equal 1, snapshot["source_revisions"]["materials/#{FakeBroker::LIBRARY}/#{row['record_id']}"]
-    assert_equal({ "id" => FakeBroker::SNAPSHOT, "library_revision" => 3, "projection_schema_version" => 1 },
+    assert_equal({ "id" => FakeBroker::SNAPSHOT, "library_revision" => 3, "projection_schema_version" => 2 },
                  snapshot["snapshot"])
     pages = @broker.requests.count { |request| request.path.include?("/snapshots/") }
     assert_equal 4, pages
@@ -618,6 +618,80 @@ class ConnectionTest < ConnectorTest
     later = @broker.requests
     assert(later.any? { |request| request.headers["if-none-match"] })
     assert(later.none? { |request| request.path.include?("/snapshots/") })
+  end
+
+  def test_version_2_rows_reach_composer_as_its_version_1_rows
+    @broker.rows["materials"] = [@broker.send(:row, 1, "materials", :material_type => "uncategorized",
+                                                                    :comments => "Note", :density_kg_m3 => nil,
+                                                                    :external_links => [{ "url" => "https://example.test/a",
+                                                                                          "label" => "A" }])]
+    @broker.rows["frames"] = [@broker.send(:row, 2, "frames", :location => "Head", :operation => "Fixed",
+                                                              :psi_g_w_mk => -0.01, :width_m => 0.0)]
+    snapshot = PhComposerElements::Reader.new(connect, api).load(%w[materials frames glazings])
+    material, frame, glazing = %w[materials frames glazings].map { |kind| snapshot["rows"][kind].first }
+    assert_equal [1, 1, 1], [material, frame, glazing].map { |row| row["wire_schema_version"] }
+    assert_equal({ "id" => material["record_id"], "name" => "Synthetic 1", "notes" => "Note",
+                   "datasheet_links" => ["https://example.test/a"], "color" => "#ffffff", "category" => "",
+                   "conductivity_w_mk" => 0.04, "density_kg_m3" => nil, "specific_heat_j_kgk" => 1000.0,
+                   "emissivity" => nil }, material["snapshot"])
+    assert_equal({ "manufacturer" => "", "product_code" => "", "position" => "Head", "operation" => "Fixed",
+                   "width_m" => 0.0, "uf_w_m2k" => 0.9, "psi_g_w_mk" => -0.01 },
+                 frame["snapshot"].slice(*%w[manufacturer product_code position operation width_m uf_w_m2k psi_g_w_mk]))
+    assert_equal %w[id name notes datasheet_links color manufacturer product_code description ug_w_m2k g_value],
+                 glazing["snapshot"].keys
+  end
+
+  def test_a_nameless_row_is_left_out_with_its_revision_and_reported_by_code
+    @broker.rows["frames"] = [@broker.send(:row, 2, "frames", :name => ""), @broker.send(:row, 3, "frames")]
+    snapshot = PhComposerElements::Reader.new(connect, api).load(%w[frames])
+    nameless = @broker.rows["frames"].first["record_id"]
+    assert_equal [@broker.rows["frames"].last["record_id"]], snapshot["rows"]["frames"].map { |row| row["record_id"] }
+    refute snapshot["source_revisions"].key?("frames/#{FakeBroker::LIBRARY}/#{nameless}")
+    assert_equal [{ "code" => "library.row_required_invalid", "kind" => "frames", "library_id" => FakeBroker::LIBRARY,
+                    "record_id" => nameless }], snapshot["warnings"]["frames"]
+  end
+
+  def test_a_name_composer_would_refuse_is_nameless_and_a_link_is_its_text_url
+    [nil, "", " \t", 5].each do |name|
+      assert PhComposerElements::Mapping.nameless?("name" => name), name.inspect
+    end
+    refute PhComposerElements::Mapping.nameless?("name" => " Wool ")
+    links = [{ "url" => "https://example.test/a" }, { "url" => 5 }, "https://example.test/b", { "label" => "x" }]
+    row = PhComposerElements::Mapping.composer_row("glazings", "external_links" => links)
+    assert_equal ["https://example.test/a"], row["datasheet_links"]
+  end
+
+  def test_the_byte_budget_is_composers_batch_size_exactly
+    [[2, 3], [], [2]].each do |nameless|
+      @broker.rows["frames"] = [2, 3, 4].map do |n|
+        @broker.send(:row, n, "frames", **(nameless.include?(n) ? { :name => "" } : {}))
+      end
+      reader = PhComposerElements::Reader.new(connect, api)
+      kept = reader.load(%w[frames])
+      size = JSON.generate({ "rows" => kept["rows"]["frames"], "warnings" => kept["warnings"]["frames"],
+                             "unavailable" => [], "freshness" => {} }).bytesize
+      [[size, nil], [size - 1, "library.limit"]].each do |limit, refused|
+        reader = PhComposerElements::Reader.new(connect, api)
+        reader.define_singleton_method(:batch_bytes) { limit }
+        if refused
+          assert_equal refused, assert_raises(PhComposerElements::Refusal) { reader.load(%w[frames]) }.code
+        else
+          assert_equal kept["rows"]["frames"].length, reader.load(%w[frames])["rows"]["frames"].length
+        end
+      end
+    end
+  end
+
+  def test_the_row_limit_counts_the_rows_kept_not_the_rows_served
+    @broker.rows["frames"] = [@broker.send(:row, 2, "frames", :name => ""), @broker.send(:row, 3, "frames")]
+    reader = PhComposerElements::Reader.new(connect, api)
+    def reader.row_limit
+      1
+    end
+    assert_equal 1, reader.load(%w[frames])["rows"]["frames"].length
+    @broker.rows["frames"] << @broker.send(:row, 4, "frames")
+    error = assert_raises(PhComposerElements::Refusal) { reader.load(%w[frames]) }
+    assert_equal "library.limit", error.code
   end
 
   def test_rows_of_an_unlabeled_library_name_the_firm
@@ -895,7 +969,7 @@ class ConnectionTest < ConnectorTest
   end
 
   def pass_through(request)
-    @broker.send(:route_to, "#{request.method} #{request.path.delete_prefix('/api/native/v1').split('?').first}",
+    @broker.send(:route_to, "#{request.method} #{request.path.delete_prefix('/api/native/v2').split('?').first}",
                  request, nil)
   end
 end

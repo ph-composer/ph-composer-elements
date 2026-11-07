@@ -194,7 +194,8 @@ module PhComposerElements
     def revisioned(snapshot, kind)
       prefix = "#{kind}/"
       revisions = snapshot["source_revisions"].select { |key, _revision| key.start_with?(prefix) }
-      batch = PhComposer::Library::Provider::Batch.new(:rows => snapshot["rows"].fetch(kind), :warnings => [],
+      warnings = snapshot.fetch("warnings", {}).fetch(kind, [])
+      batch = PhComposer::Library::Provider::Batch.new(:rows => snapshot["rows"].fetch(kind), :warnings => warnings,
                                                        :unavailable => [], :freshness => {})
       PhComposer::Library::Provider::RevisionedBatch.new(:batch => batch, :snapshot => snapshot["snapshot"],
                                                          :source_revisions => revisions)

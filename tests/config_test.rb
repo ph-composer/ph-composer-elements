@@ -6,8 +6,8 @@ class ConfigTest < ConnectorTest
   def test_production_is_the_default_and_derives_the_service_identifiers
     config = PhComposerElements::Config.load(PhComposerElements::Settings.new)
     refute config.development?
-    assert_equal "https://elements.bldgtyp.com/api/native/v1/broker", config.issuer
-    assert_equal "https://elements.bldgtyp.com/api/native/v1/libraries", config.resource
+    assert_equal "https://elements.bldgtyp.com/api/native/v2/broker", config.issuer
+    assert_equal "https://elements.bldgtyp.com/api/native/v2/libraries", config.resource
     assert_equal "ph-composer-elements", config.client_id
   end
 
@@ -16,7 +16,7 @@ class ConfigTest < ConnectorTest
     settings.write("developer_origin", "http://localhost:5173")
     config = PhComposerElements::Config.load(settings)
     assert config.development?
-    assert_equal "http://localhost:5173/api/native/v1/broker", config.issuer
+    assert_equal "http://localhost:5173/api/native/v2/broker", config.issuer
 
     ["http://elements.bldgtyp.com", "https://staging.example.test", "http://10.0.0.2:5173"].each do |origin|
       assert_refused { PhComposerElements::Config.new(:origin => origin, :development => true) }

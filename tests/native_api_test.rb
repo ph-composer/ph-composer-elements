@@ -41,7 +41,7 @@ class NativeApiTest < ConnectorTest
                                       :state => "s" * 43, :challenge => "c" * 43, :installation_label => "SketchUp")
     assert_equal "#{@service.origin}/connect/lh.handle", started["launch_url"]
     sent = @service.recorded.first
-    assert_equal "/api/native/v1/broker/transactions", sent.path
+    assert_equal "/api/native/v2/broker/transactions", sent.path
     assert_equal({ "client_id" => "ph-composer-elements", "code_challenge" => "c" * 43,
                    "code_challenge_method" => "S256", "redirect_uri" => "http://127.0.0.1:1/ph-elements/callback",
                    "state" => "s" * 43, "scope" => "library.read", "installation_label" => "SketchUp" }, sent.json)
@@ -71,7 +71,7 @@ class NativeApiTest < ConnectorTest
   end
 
   def test_a_token_answer_from_another_issuer_or_shape_is_lost_not_trusted
-    [{ "iss" => "https://elements.bldgtyp.com/api/native/v1/broker" }, { "token_type" => "MAC" },
+    [{ "iss" => "https://elements.bldgtyp.com/api/native/v2/broker" }, { "token_type" => "MAC" },
      { "access_token" => "short" }, { "connection_id" => "Firm A" }, { "expires_in" => 0 }].each do |change|
       @service.handler = ->(_request) { FakeService.json(200, tokens_body.merge(change)) }
       error = assert_raises(PhComposerElements::Http::Lost) { @api.refresh(REFRESH) }
@@ -160,23 +160,29 @@ class NativeApiTest < ConnectorTest
 
     @service.handler = ->(_request) { FakeService.json(200, manifest_body) }
     assert_lost { @api.manifest(ACCESS, LIBRARY) }
+    # A version 1 service, or a kind in another row version, is not one this connector maps.
+    [{ "api_schema_version" => 1 },
+     { "kinds" => { "materials" => { "wire_schema_version" => 1, "count" => 2, "bytes" => 100 } } }].each do |change|
+      @service.handler = ->(_request) { FakeService.json(200, manifest_body.merge(change), "ETag" => '"m2"') }
+      assert_lost { @api.manifest(ACCESS, LIBRARY) }
+    end
     assert_raises(PhComposerElements::Refusal) { @api.manifest(ACCESS, "../../broker/token") }
   end
 
   def test_pages_pass_the_cursor_opaquely_and_check_every_row
     @service.handler = lambda do |_request|
-      FakeService.json(200, { "snapshot_id" => SNAPSHOT, "kind" => "frames", "wire_schema_version" => 1,
+      FakeService.json(200, { "snapshot_id" => SNAPSHOT, "kind" => "frames", "wire_schema_version" => 2,
                               "rows" => [row(1)], "next_cursor" => "cu.k1.r.mac" })
     end
     page = @api.page(ACCESS, LIBRARY, SNAPSHOT, "frames", :cursor => "cu.k1.prev.mac", :limit => 2)
     assert_equal "cu.k1.r.mac", page["next_cursor"]
-    assert_equal "/api/native/v1/libraries/#{LIBRARY}/snapshots/#{SNAPSHOT}/frames?cursor=cu.k1.prev.mac&limit=2",
+    assert_equal "/api/native/v2/libraries/#{LIBRARY}/snapshots/#{SNAPSHOT}/frames?cursor=cu.k1.prev.mac&limit=2",
                  @service.recorded.first.path
 
     [{ "kind" => "materials" }, { "snapshot_id" => LIBRARY }, { "rows" => [row(1), row(2), row(3)] },
      { "rows" => [row(1).merge("record_revision" => 0)] }, { "next_cursor" => "bad cursor" }].each do |change|
       @service.handler = lambda do |_request|
-        FakeService.json(200, { "snapshot_id" => SNAPSHOT, "kind" => "frames", "wire_schema_version" => 1,
+        FakeService.json(200, { "snapshot_id" => SNAPSHOT, "kind" => "frames", "wire_schema_version" => 2,
                                 "rows" => [row(1)], "next_cursor" => nil }.merge(change))
       end
       assert_lost { @api.page(ACCESS, LIBRARY, SNAPSHOT, "frames", :limit => 2) }
@@ -184,7 +190,7 @@ class NativeApiTest < ConnectorTest
     assert_raises(PhComposerElements::Refusal) { @api.page(ACCESS, LIBRARY, SNAPSHOT, "walls") }
 
     @service.handler = lambda do |_request|
-      FakeService.json(200, { "snapshot_id" => SNAPSHOT, "kind" => "frames", "wire_schema_version" => 1,
+      FakeService.json(200, { "snapshot_id" => SNAPSHOT, "kind" => "frames", "wire_schema_version" => 2,
                               "rows" => [], "next_cursor" => nil })
     end
     @api.page(ACCESS, LIBRARY, SNAPSHOT, "frames", :cursor => "")
@@ -330,7 +336,7 @@ class NativeApiTest < ConnectorTest
 
   def tokens_body
     { "access_token" => ACCESS, "refresh_token" => REFRESH, "token_type" => "Bearer", "expires_in" => 300,
-      "connection_id" => CONNECTION, "library_id" => LIBRARY, "iss" => "#{@service.origin}/api/native/v1/broker" }
+      "connection_id" => CONNECTION, "library_id" => LIBRARY, "iss" => "#{@service.origin}/api/native/v2/broker" }
   end
 
   def me_body
@@ -340,9 +346,8 @@ class NativeApiTest < ConnectorTest
   end
 
   def manifest_body
-    { "api_schema_version" => 1, "projection_schema_version" => 1, "snapshot_id" => SNAPSHOT,
+    { "api_schema_version" => 2, "projection_schema_version" => 2, "snapshot_id" => SNAPSHOT,
       "library_revision" => 4, "created_at" => "2026-11-02T00:00:00Z",
-      "kinds" => { "materials" => { "wire_schema_version" => 1, "count" => 2, "bytes" => 100 } },
-      "excluded" => {}, "omitted_fields" => {} }
+      "kinds" => { "materials" => { "wire_schema_version" => 2, "count" => 2, "bytes" => 100 } } }
   end
 end

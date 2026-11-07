@@ -5,7 +5,7 @@ require_relative "../ph_composer_elements/loopback"
 require_relative "../ph_composer_elements/pkce"
 
 class LoopbackTest < ConnectorTest
-  ISSUER = "https://elements.bldgtyp.com/api/native/v1/broker"
+  ISSUER = "https://elements.bldgtyp.com/api/native/v2/broker"
   PATH = "/ph-elements/callback"
 
   def setup
@@ -41,7 +41,7 @@ class LoopbackTest < ConnectorTest
     waiter = start
     assert_includes get_path("/favicon.ico"), "404"
     assert_includes get(query("code" => "c", "state" => "wrong")), "400"
-    assert_includes get(query("code" => "c", "iss" => "https://elements.bldgtyp.com/api/native/v1/broker/")), "400"
+    assert_includes get(query("code" => "c", "iss" => "https://elements.bldgtyp.com/api/native/v2/broker/")), "400"
     assert_includes get(query("code" => "c") + "&code=again"), "400"
     assert_includes get(query("code" => "")), "400"
     assert_includes get(query("code" => "c" * 513)), "400"

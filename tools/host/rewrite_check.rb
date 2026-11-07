@@ -29,7 +29,7 @@ def drive(seconds)
 end
 
 def get(origin, path, access, etag = nil, encoding = nil)
-  uri = URI("#{origin}/api/native/v1#{path}")
+  uri = URI("#{origin}/api/native/v2#{path}")
   request = Net::HTTP::Get.new(uri)
   request["Authorization"] = "Bearer #{access}"
   request["If-None-Match"] = etag if etag

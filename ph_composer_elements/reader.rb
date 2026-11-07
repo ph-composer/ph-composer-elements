@@ -3,6 +3,7 @@
 require "json"
 require_relative "refusal"
 require_relative "native_api"
+require_relative "mapping"
 
 module PhComposerElements
   # Loads a Library snapshot into memory: the manifest, then every page of each requested kind,
@@ -11,8 +12,9 @@ module PhComposerElements
   # ETag still names it. PH-Composer loads one kind at a time and each open model loads on its own,
   # so a use-check may name any snapshot this connection loaded for that kind, not only the latest:
   # the reader remembers which (ids only, no rows) until it is cleared. The result is plain data shaped as
-  # PH-Composer's v1 rows plus the Batch-v2 transport (`snapshot` and `source_revisions`);
-  # converting it to PH-Composer's objects is the provider's job (provider.rb).
+  # PH-Composer's v1 rows (mapped from the service's version 2 rows, `Mapping`) plus the Batch-v2
+  # transport (`snapshot` and `source_revisions`) and, per kind, the coded warnings for rows left
+  # out; converting it to PH-Composer's objects is the provider's job (provider.rb).
   #
   # Every request of one load or use-check is made on one connection: a reconnect part way through
   # refuses it as `connection.changed` (reload). The in-memory snapshot is dropped whenever the
@@ -23,6 +25,9 @@ module PhComposerElements
   class Reader
     ROW_LIMIT = 20_000
     BATCH_BYTES = 64 * 1024 * 1024
+    # What PH-Composer's measure (`JSON.generate(batch.to_h)`) adds around the rows and warnings.
+    BATCH_OVERHEAD = JSON.generate({ "rows" => [], "warnings" => [], "unavailable" => [], "freshness" => {} })
+                         .bytesize
     ENDED = %w[library.paused library.gone].freeze
     # How many (kind, snapshot) pairs a use-check can still name; the oldest are forgotten first.
     LOADED_LIMIT = 256
@@ -170,15 +175,16 @@ module PhComposerElements
     def build(manifest, kinds, me, pin)
       rows = {}
       revisions = {}
+      warnings = {}
       kinds.each do |kind|
         summary = manifest["kinds"][kind]
         refuse("library.kind_unavailable", pin[0]) unless summary
-        rows[kind] = read_kind(manifest, kind, summary, pin, library_name(me), revisions)
+        rows[kind], warnings[kind] = read_kind(manifest, kind, summary, pin, library_name(me), revisions)
       end
       { "connection_id" => pin[0], "library_id" => pin[1], "etag" => manifest["etag"],
         "snapshot" => { "id" => manifest["snapshot_id"], "library_revision" => manifest["library_revision"],
                         "projection_schema_version" => manifest["projection_schema_version"] },
-        "rows" => rows, "source_revisions" => revisions }.freeze
+        "rows" => rows, "source_revisions" => revisions, "warnings" => warnings }.freeze
     end
 
     # A new Library has no label of its own yet; rows then name the firm.
@@ -186,14 +192,19 @@ module PhComposerElements
       me["library_label"].strip.empty? ? me["organization_name"] : me["library_label"]
     end
 
+    # The kind's mapped rows and the warnings for rows left out. The envelope checks (served count,
+    # `id` against `record_id`, no repeats) run on every served row; a row PH-Composer would refuse
+    # for its name is then left out with its source revision, as one coded warning. PH-Composer's
+    # Batch budget is checked on what it will measure: the mapped rows and the warnings.
     def read_kind(manifest, kind, summary, pin, library_name, revisions)
       count = summary["count"]
-      refuse("library.limit", pin[0]) if count > ROW_LIMIT
       wire_version = summary["wire_schema_version"]
       library_id = pin[1]
       rows = []
+      warnings = []
+      served = 0
       seen = {}
-      bytes = 0
+      bytes = BATCH_OVERHEAD
       cursor = nil
       loop do
         page = on(pin) { |access, library|
@@ -204,25 +215,38 @@ module PhComposerElements
           record = row["record_id"]
           inconsistent!(pin) if seen.key?(record) || row["wire"]["id"] != record
           seen[record] = true
-          revisions["#{kind}/#{library_id}/#{record}"] = row["record_revision"]
-          rows << { "library_id" => library_id, "library_name" => library_name, "record_id" => record,
-                    "wire_schema_version" => wire_version, "snapshot" => row["wire"] }
+          served += 1
+          mapped = Mapping.composer_row(kind, row["wire"])
+          if Mapping.nameless?(mapped)
+            warnings << { "code" => Mapping::NAMELESS, "kind" => kind, "library_id" => library_id,
+                          "record_id" => record }
+            added = warnings.last
+          else
+            revisions["#{kind}/#{library_id}/#{record}"] = row["record_revision"]
+            rows << { "library_id" => library_id, "library_name" => library_name, "record_id" => record,
+                      "wire_schema_version" => Mapping::COMPOSER_WIRE_VERSION, "snapshot" => mapped }
+            added = rows.last
+          end
           # Composer budgets each kind's Batch; refuse as soon as this one is over it.
-          bytes += JSON.generate(rows.last).bytesize + 1
-          refuse("library.limit", pin[0]) if bytes > batch_bytes
+          bytes += JSON.generate(added).bytesize + 1
+          refuse("library.limit", pin[0]) if bytes > batch_bytes || rows.length > row_limit
         end
-        inconsistent!(pin) if rows.length > count
+        inconsistent!(pin) if served > count
         cursor = page["next_cursor"]
         break if cursor.nil?
 
         inconsistent!(pin) if page["rows"].empty?
       end
-      inconsistent!(pin) unless rows.length == count
-      rows
+      inconsistent!(pin) unless served == count
+      [rows, warnings]
     end
 
     def batch_bytes
       BATCH_BYTES
+    end
+
+    def row_limit
+      ROW_LIMIT
     end
 
     def inconsistent!(pin)

@@ -94,6 +94,51 @@ module PhElementsHost
     e.code
   end
 
+  # The store's view without a value: the pointer's connection ID (public), whether it names the
+  # connection in memory, and how many revokes are owed. A refused read is its code.
+  def store_state
+    credentials = connection.instance_variable_get(:@credentials)
+    pointer = credentials.pointer
+    { "pointer" => pointer, "pointer_matches" => pointer == connection.connection_id,
+      "owed_revokes" => credentials.owed.length }
+  rescue PhComposerElements::Refusal => e
+    { "error" => e.code }
+  end
+
+  # The loopback port a sign-in in progress listens on, for the port collision check; nil when none.
+  def callback_port
+    waiting = connection.instance_variable_get(:@waiting)
+    waiting && Integer(waiting.redirect_uri[/:(\d+)\//, 1])
+  end
+
+  # A copy (see `copy`) with the wall time SketchUp's main thread spent in it, in milliseconds; the
+  # use-check runs inside it (ph-composer-elements#9).
+  def timed_copy(kind, choice, **options)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    result = copy(kind, choice, **options)
+    { "elapsed_ms" => ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round,
+      "status" => result["status"], "code" => result["code"] }
+  end
+
+  # Holds the next use-check `seconds` before it is sent and touches `marker` when the hold starts,
+  # so a record can be deleted or archived in the browser while the copy waits. Keep `seconds` under
+  # the connector's 4 s bound, or the copy answers `unavailable` instead.
+  def hold_use_check!(marker, seconds: 3)
+    held = false
+    hold = Module.new do
+      define_method(:use_check) do |*args, **options|
+        unless held
+          held = true
+          File.write(marker, Time.now.utc.iso8601(3))
+          sleep seconds
+        end
+        super(*args, **options)
+      end
+    end
+    PhComposerElements::NativeApi.prepend(hold)
+    nil
+  end
+
   # Captures the consent URL instead of (or as well as) opening it, so a test browser can drive it.
   # Read it back with `PhElementsHost.consent_url`.
   def capture_consent!(open: true)

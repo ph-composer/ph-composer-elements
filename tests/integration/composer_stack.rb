@@ -31,7 +31,7 @@ class ComposerStackTest < PhComposerTestCase
 
   EXPECTED = {
     "registered" => true, "authorizing" => true, "connected" => "connected", "callback_answer" => "200",
-    "label" => "PH-Elements: #{FIRM}", "stored_items" => 1,
+    "label" => "PH-Elements: #{FIRM}", "stored_items" => 2,
     "materials" => "ready", "frames" => "ready", "glazings" => "ready", "revisioned" => true,
     "copy" => "committed", "source_revision_kept" => true,
     "disconnected" => "disconnected", "listed_after_disconnect" => false, "stored_after_disconnect" => 0,
@@ -108,7 +108,7 @@ class ComposerStackTest < PhComposerTestCase
 
     connection_id = store.items.keys.first&.last
     receipt["disconnected"] = lifecycle("disconnect").dig("value", "state")
-    drive(10) { !@consent.listed.include?(connection_id) }
+    drive(10) { !@consent.listed.include?(connection_id) && store.items.empty? }
     receipt["listed_after_disconnect"] = @consent.listed.include?(connection_id)
     receipt["stored_after_disconnect"] = store.items.length
     receipt["catalog_after_disconnect"] = catalog("materials").fetch("generation")

@@ -56,11 +56,11 @@ class ConnectionTest < ConnectorTest
     assert_equal "PH-Elements: Synthetic Firm", status["label"]
     family = @broker.live.first
     assert_equal family.connection_id, status["connection_id"]
-    assert_equal [[PROVIDER, family.connection_id]], @store.items.keys
-    stored = JSON.parse(@store.items.values.first)
+    assert_equal [[PROVIDER, family.connection_id]], connection_items.keys
+    stored = JSON.parse(connection_items.values.first)
     assert_equal family.refresh, stored["refresh_token"]
-    refute_includes @store.items.values.first, family.access
-    assert_equal family.connection_id, @settings.read("connection_id")
+    refute_includes connection_items.values.first, family.access
+    assert_equal family.connection_id, pointer
     assert_match %r{\A#{Regexp.escape(@broker.service.origin)}/connect/lh\.}, @opened.first
     assert_operator @changes, :>=, 1
 
@@ -153,7 +153,7 @@ class ConnectionTest < ConnectorTest
     family = @broker.live.first
     assert_equal 2, family.generation
     refute_equal first, family.refresh
-    assert_equal family.refresh, JSON.parse(@store.items.values.first)["refresh_token"]
+    assert_equal family.refresh, JSON.parse(connection_items.values.first)["refresh_token"]
   end
 
   def test_refresh_is_single_flight
@@ -258,9 +258,9 @@ class ConnectionTest < ConnectorTest
     refresh = @broker.live.first.refresh
     connection.disconnect
     assert_equal "disconnected", connection.status["state"]
-    assert_empty @store.items
-    assert_nil @settings.read("connection_id")
-    drive { @broker.revoked_tokens.any? }
+    assert_empty connection_items
+    assert_nil pointer
+    drive { @store.items.empty? }
     assert_equal [refresh], @broker.revoked_tokens
     assert_empty @broker.live
   end
@@ -271,8 +271,85 @@ class ConnectionTest < ConnectorTest
     connection.disconnect
     pump(0.5)
     assert_equal "disconnected", connection.status["state"]
-    assert_empty @store.items
-    assert_nil @settings.read("connection_id")
+    assert_empty connection_items
+    assert_nil pointer
+    assert_equal [[PROVIDER, PhComposerElements::Credentials::OWED]], @store.items.keys, "the revoke is still owed"
+  end
+
+  # A quit right after Disconnect (#10): the revoke never ran, so the next start sends it once,
+  # then forgets it.
+  def test_a_revoke_a_quit_interrupted_is_sent_on_the_next_start
+    quitting = Class.new(PhComposerElements::Host) do
+      attr_accessor :quit
+
+      def async(work, done)
+        quit ? nil : super
+      end
+    end.new
+    connection = connect(:connection => build(:host => quitting))
+    refresh = @broker.live.first.refresh
+    quitting.quit = true
+    connection.disconnect
+    pump(0.2)
+    assert_empty @broker.revoked_tokens
+    assert_equal [[PROVIDER, PhComposerElements::Credentials::OWED]], @store.items.keys
+    restarted = build
+    assert_equal "disconnected", restarted.status["state"]
+    drive { @store.items.empty? }
+    assert_equal [refresh], @broker.revoked_tokens
+    assert_empty @broker.live
+  end
+
+  # A refusal without the service's own code (an edge or a proxy answered) is not the service's
+  # answer: the revoke stays owed until the service gives one.
+  def test_a_revoke_answered_only_by_an_edge_stays_owed
+    connection = connect
+    refresh = @broker.live.first.refresh
+    @broker.override("POST /broker/revoke") { |_request, _query| FakeService.json(403, {}) }
+    connection.disconnect
+    pump(0.3)
+    assert_equal [[PROVIDER, PhComposerElements::Credentials::OWED]], @store.items.keys
+    @broker.override("POST /broker/revoke") { |request, _query| pass_through(request) }
+    build
+    drive { @store.items.empty? }
+    assert_includes @broker.revoked_tokens, refresh
+    assert_empty @broker.live
+  end
+
+  # A process that ended between owing a revoke and erasing the connection left both: the start
+  # never uses that credential, and revokes it.
+  def test_a_restart_never_restores_a_credential_it_owes_a_revoke
+    connect
+    refresh = @broker.live.first.refresh
+    PhComposerElements::Credentials.new(@store, PROVIDER, :issuer => @broker.config.issuer).owe(refresh)
+    restarted = build
+    assert_equal "disconnected", restarted.status["state"]
+    drive { @store.items.empty? }
+    assert_equal [refresh], @broker.revoked_tokens
+    assert_empty @broker.live
+  end
+
+  # An owed revoke is bound to the issuer that minted the credential, like the credential itself.
+  def test_a_revoke_owed_to_another_issuer_is_never_sent
+    other = "phe_rt.other-#{SecureRandom.hex(16)}"
+    @store.items[[PROVIDER, PhComposerElements::Credentials::OWED]] =
+      JSON.generate({ "v" => 1, "issuer" => "http://127.0.0.1:9/api/native/v2/broker", "tokens" => [other] }).b
+    build
+    pump(0.3)
+    refute(@broker.requests.any? { |request| request.body.to_s.include?(other) })
+  end
+
+  # SketchUp keeps its defaults in memory until a clean quit (#12): a crash right after Connect
+  # still finds the connection, and its stored credential is not orphaned.
+  def test_a_crash_right_after_connect_keeps_the_connection
+    connection = connect
+    id = connection.connection_id
+    Sketchup.reset_stub
+    restarted = build
+    assert_equal %W[connected #{id}], [restarted.status["state"], restarted.connection_id]
+    @now += 400
+    restarted.with_access { nil }
+    assert_equal 2, @broker.live.first.generation
   end
 
   def test_reconnecting_replaces_and_revokes_the_previous_connection
@@ -281,7 +358,8 @@ class ConnectionTest < ConnectorTest
     connect(:connection => connection)
     drive { old.revoked }
     refute_equal old.connection_id, connection.status["connection_id"]
-    assert_equal [[PROVIDER, @broker.live.first.connection_id]], @store.items.keys
+    assert_equal [[PROVIDER, @broker.live.first.connection_id]], connection_items.keys
+    drive { !@store.items.key?([PROVIDER, PhComposerElements::Credentials::OWED]) }
   end
 
   def test_a_cancelled_re_sign_in_keeps_the_connection_already_held
@@ -291,7 +369,7 @@ class ConnectionTest < ConnectorTest
     connect(:error => "access_denied", :connection => connection)
     assert_equal held, connection.status
     assert_equal stored, @store.items
-    assert_equal held["connection_id"], @settings.read("connection_id")
+    assert_equal held["connection_id"], pointer
     @now += 400
     connection.with_access { nil }
     assert_equal 2, @broker.live.first.generation
@@ -314,7 +392,7 @@ class ConnectionTest < ConnectorTest
     assert_raises(PhComposerElements::NativeApi::ServiceRefusal) { value_within(reading) }
     drive { family.revoked }
     assert_equal "disconnected", connection.status["state"]
-    assert_empty @store.items
+    drive { @store.items.empty? }
   end
 
   def test_a_late_refresh_failure_does_not_touch_the_connection_that_replaced_it
@@ -343,7 +421,7 @@ class ConnectionTest < ConnectorTest
     assert_raises(PhComposerElements::NativeApi::ServiceRefusal) { value_within(reading) }
     pump(0.2)
     assert_equal replacement, connection.status
-    assert_equal [[PROVIDER, replacement["connection_id"]]], @store.items.keys
+    assert_equal [[PROVIDER, replacement["connection_id"]]], connection_items.keys
   end
 
   def test_a_retryable_refresh_failure_backs_off_before_trying_again
@@ -444,7 +522,7 @@ class ConnectionTest < ConnectorTest
     legacy = "phe_rt.legacy-#{SecureRandom.hex(16)}"
     @store.items[[PROVIDER, "legacy-connection"]] =
       JSON.generate({ "v" => 1, "refresh_token" => legacy, "library_id" => FakeBroker::LIBRARY }).b
-    @settings.write("connection_id", "legacy-connection")
+    point("legacy-connection")
     error = assert_raises(PhComposerElements::Refusal) do
       PhComposerElements::Credentials.new(@store, PROVIDER, :issuer => @broker.config.issuer)
                                      .read("legacy-connection")
@@ -461,6 +539,7 @@ class ConnectionTest < ConnectorTest
 
   def test_a_spent_credential_the_store_cannot_mark_or_erase_is_not_found_after_a_restart
     connection = connect
+    id = connection.connection_id
     @now += 400
     @broker.override("POST /broker/token") { |_request, _query| token_refusal(401, "auth.revoked") }
     def @store.write(*)
@@ -473,7 +552,7 @@ class ConnectionTest < ConnectorTest
     sent = refresh_count
     assert_raises(PhComposerElements::Refusal) { connection.with_access { nil } }
     assert_equal sent, refresh_count, "a credential that cannot be marked spent is not sent"
-    drive { @settings.read("connection_id").nil? }
+    drive { @settings.read(PhComposerElements::Connection::ABANDONED) == id }
     assert_equal "disconnected", build.status["state"]
   end
 
@@ -567,7 +646,7 @@ class ConnectionTest < ConnectorTest
   end
 
   def test_a_known_connection_without_a_credential_needs_a_new_sign_in
-    @settings.write("connection_id", "00000000-0000-4000-8000-0000000000cc")
+    point("00000000-0000-4000-8000-0000000000cc")
     assert_equal "reauthorization_required", build.status["state"]
   end
 
@@ -961,7 +1040,23 @@ class ConnectionTest < ConnectorTest
 
   # Nothing in the store can be sent: at most the no-credential marker of a refused connection.
   def assert_no_credential_stored
-    @store.items.each_value { |value| assert_equal({ "v" => 1, "spent" => true }, JSON.parse(value)) }
+    refute @store.items.key?([PROVIDER, PhComposerElements::Credentials::OWED])
+    connection_items.each_value { |value| assert_equal({ "v" => 1, "spent" => true }, JSON.parse(value)) }
+  end
+
+  # The connections' own items: the store less its pointer and owed revokes.
+  def connection_items
+    fixed = [PhComposerElements::Credentials::POINTER, PhComposerElements::Credentials::OWED]
+    @store.items.reject { |(_provider, key), _value| fixed.include?(key) }
+  end
+
+  def pointer
+    PhComposerElements::Credentials.new(@store, PROVIDER, :issuer => @broker.config.issuer).pointer
+  end
+
+  def point(connection_id)
+    @store.items[[PROVIDER, PhComposerElements::Credentials::POINTER]] =
+      JSON.generate({ "v" => 1, "connection_id" => connection_id }).b
   end
 
   def token_refusal(status, code)

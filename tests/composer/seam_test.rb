@@ -133,7 +133,7 @@ class ComposerSeamTest < PhComposerTestCase
     assert_equal "PH-Elements: Synthetic Firm", listed.fetch("label")
     family = @broker.live.first
     items = PhComposer::Library::Connection::CredentialStore.backend.items
-    assert_equal [[KIND, family.connection_id]], items.keys
+    assert_equal [[KIND, family.connection_id], [KIND, PhComposerElements::Credentials::POINTER]], items.keys
     assert_equal family.refresh, JSON.parse(items.values.first).fetch("refresh_token")
     assert_no_secret(listed)
   end
@@ -299,8 +299,7 @@ class ComposerSeamTest < PhComposerTestCase
     load
     family = @broker.live.first
     assert_equal "disconnected", lifecycle("disconnect").dig("value", "state")
-    drive { family.revoked }
-    assert_empty PhComposer::Library::Connection::CredentialStore.backend.items
+    drive { family.revoked && PhComposer::Library::Connection::CredentialStore.backend.items.empty? }
     assert_nil catalog.fetch("generation")
   end
 
@@ -308,7 +307,9 @@ class ComposerSeamTest < PhComposerTestCase
     connect
     @broker.close
     assert_equal "disconnected", lifecycle("remove").dig("value", "state")
-    assert_empty PhComposer::Library::Connection::CredentialStore.backend.items
+    # Only the revoke stays, owed until the service answers.
+    assert_equal [[KIND, PhComposerElements::Credentials::OWED]],
+                 PhComposer::Library::Connection::CredentialStore.backend.items.keys
   end
 
   def test_version_2_rows_are_admitted_whole_and_a_nameless_frame_is_reported_by_code

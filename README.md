@@ -41,9 +41,14 @@ passes its 30-day limit or goes unused for seven days.
 
 The refresh credential is kept in the operating system's credential store through
 PH-Composer (the macOS login Keychain; Windows Credential Manager), one item per connection,
-keyed by the connection's public ID. Nothing secret is written to the SKP, model attributes,
-SketchUp defaults, the Ruby Console, logs or exports. SketchUp's defaults hold only the public
-connection ID and, for developers, the development origin.
+keyed by the connection's public ID. Two more items sit beside it: `current`, the public ID of
+the connection in use (SketchUp's defaults reach disk only on a clean quit, so a crash would lose
+it there), and `revoke-owed`, the credentials a Disconnect or a replacement has not yet heard the
+service revoke. A revoke that a quit or an outage interrupts is sent again at the next start and
+forgotten once the service answers. Nothing secret is written to the SKP, model attributes,
+SketchUp defaults, the Ruby Console, logs or exports. SketchUp's defaults hold only, for
+developers, the development origin, and the public ID of a connection whose stored item the
+store would neither mark spent nor erase, so a restart never uses it.
 
 ## Install
 

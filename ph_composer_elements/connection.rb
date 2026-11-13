@@ -17,7 +17,9 @@ module PhComposerElements
   #
   # Credentials. The refresh credential is in memory and in PH-Composer's credential store, keyed
   # by the connection ID; the access credential is in memory only and lasts 300 seconds. The
-  # public connection ID is kept in SketchUp's defaults so a restart can find the stored item.
+  # public connection ID is kept in the same store (Credentials#point), so a restart, even after a
+  # crash, can find the stored item. A revoke the service has not yet answered is owed in the store
+  # too, and sent again at the next start.
   # The store is called from worker threads as well as the main thread, never while waiting for the
   # main thread.
   #
@@ -30,6 +32,9 @@ module PhComposerElements
   # attempt waits out a short backoff.
   class Connection
     LABEL = "PH-Elements"
+    # A connection whose stored item the store would neither mark nor erase: SketchUp's defaults
+    # name it so a restart never uses it.
+    ABANDONED = "abandoned_connection_id"
     SKEW = 30
     BACKOFF = 15
     # The service's own answers that mean it rolled back without consuming the credential.
@@ -60,7 +65,12 @@ module PhComposerElements
       @backoff_code = nil
       @epoch = 0
       clear_memory
-      @mutex.synchronize { restore }
+      # A store that refused the restore (a locked keychain the user did not unlock) is not asked again.
+      return unless @mutex.synchronize { restore }
+
+      owed = @credentials.owed
+      @mutex.synchronize { abandon_owed(owed) }
+      owed.each { |token| retire(token) }
     end
 
     def inspect
@@ -121,22 +131,27 @@ module PhComposerElements
 
     # Main thread. Erases the local credential and revokes the connection at the service; the
     # erasure does not wait for, or depend on, the revoke's answer, and the revoke runs off the main
-    # thread with the credential still in memory (including one a refresh has in flight). A sign-in
-    # in progress is cancelled. Imported copies in models are untouched.
+    # thread with the credential still in memory (including one a refresh has in flight). Until the
+    # service answers, the credential is kept only as an owed revoke, which the next start sends if
+    # this one cannot. A sign-in in progress is cancelled. Imported copies in models are untouched.
     def disconnect
-      tokens, connection_id = @mutex.synchronize do
+      token = @mutex.synchronize do
         @attempt += 1
         @waiting&.close
         @waiting = nil
-        held = [[@refresh_token, @in_flight, @revocable, @access_token].compact.first, @connection_id]
+        id = @connection_id
+        held = [@refresh_token, @in_flight, @revocable, @access_token].compact.first || stored_token(id)
         clear_memory
         transition("disconnected", nil)
-        @credentials.delete(held[1]) if held[1]
+        @credentials.owe(held) if held
+        if id
+          @credentials.unpoint
+          @credentials.delete(id)
+        end
         held
       end
       forget
-      @settings.write("connection_id", nil) if connection_id
-      @host.async(-> { revoke(tokens) }, ->(_result, _error) {}) if tokens
+      retire(token) if token
       notify
       nil
     end
@@ -234,10 +249,11 @@ module PhComposerElements
     end
 
     # Under the lock, on the main thread when made. A restart finds the connection by its public
-    # ID; a missing or unreadable credential for a known connection needs a new sign-in.
+    # ID; a missing or unreadable credential for a known connection needs a new sign-in. False
+    # when the store could not be read.
     def restore
-      connection_id = @settings.read("connection_id")
-      return unless connection_id
+      connection_id = @credentials.pointer
+      return true unless connection_id && connection_id != @settings.read(ABANDONED)
 
       @connection_id = connection_id
       stored = @credentials.read(connection_id)
@@ -248,8 +264,10 @@ module PhComposerElements
       else
         transition("reauthorization_required", Refusals::REAUTHORIZE.diagnostic)
       end
+      true
     rescue Refusal => error
       transition("reauthorization_required", Refusals.outcome(error.code).diagnostic)
+      error.code != "credential.read_failed"
     end
 
     # Worker thread: the whole sign-in, from transaction to stored credential.
@@ -302,27 +320,30 @@ module PhComposerElements
       end
     end
 
-    # Worker thread: stores the new connection's credential, then makes it current. A failed write
-    # leaves no usable new connection: it is revoked and a new sign-in is needed. A connection this
-    # one replaces is erased and revoked.
+    # Worker thread: stores the new connection and makes it current, under the lock, so a cancelled
+    # attempt writes nothing. Each store write leaves a state a restart can finish from: the new
+    # credential (and any connection it replaces) is owed its revoke before the pointer moves, the
+    # pointer moves before the credential is written, and the new credential's debt is settled only
+    # once it is stored. A failed write leaves the connection held before, if any; the new one is
+    # revoked.
     def adopt(attempt, tokens)
-      begin
-        @credentials.write(tokens.connection_id, :refresh_token => tokens.refresh_token,
-                                                 :library_id => tokens.library_id)
-      rescue Refusal
-        revoke(tokens.refresh_token)
-        @mutex.synchronize do
-          if attempt == @attempt
-            @prior = nil
-            transition("reauthorization_required", Refusals::REAUTHORIZE.diagnostic)
-          end
-        end
-        raise
-      end
       current, replaced = @mutex.synchronize do
         next [false, nil] unless attempt == @attempt
 
-        prior = [@connection_id, [@refresh_token, @in_flight, @revocable].compact.first]
+        prior = [@connection_id, [@refresh_token, @in_flight, @revocable].compact.first || stored_token(@connection_id)]
+        replacing = prior[0] && prior[0] != tokens.connection_id && prior[1]
+        @credentials.owe(tokens.refresh_token)
+        @credentials.owe(prior[1]) if replacing
+        begin
+          @credentials.point(tokens.connection_id)
+          @credentials.write(tokens.connection_id, :refresh_token => tokens.refresh_token,
+                                                   :library_id => tokens.library_id)
+        rescue Refusal
+          # The held connection stays; it stays owed only if the pointer cannot go back to it.
+          @credentials.paid(prior[1]) if repoint(prior[0]) && replacing
+          next [:unstored, nil]
+        end
+        @credentials.paid(tokens.refresh_token)
         clear_memory
         @connection_id = tokens.connection_id
         @library_id = tokens.library_id
@@ -334,20 +355,17 @@ module PhComposerElements
         transition("connected", nil)
         [true, prior]
       end
-      unless current
-        @credentials.delete(tokens.connection_id)
+      unless current == true
+        @credentials.delete(tokens.connection_id) if current
         revoke(tokens.refresh_token)
-        raise Refusal, "callback.cancelled"
-      end
-      @host.defer do
-        @settings.write("connection_id", tokens.connection_id) if connection_id == tokens.connection_id
+        raise Refusal, current ? "credential.write_failed" : "callback.cancelled"
       end
       old_id, old_token = replaced
       forget if old_id
       return unless old_id && old_id != tokens.connection_id
 
       @credentials.delete(old_id)
-      revoke(old_token) if old_token
+      settle_revoke(old_token) if old_token
     end
 
     # Main thread: the sign-in's outcome. A failed sign-in returns to the connection held before
@@ -503,9 +521,9 @@ module PhComposerElements
     # later disconnect can still revoke the connection at the service.
     def drop_credentials(revocable = nil)
       @epoch += 1
-      if @connection_id && !@credentials.spend(@connection_id)
+      if @connection_id && !@credentials.spend(@connection_id) && !@credentials.unpoint
         orphan = @connection_id
-        @host.defer { @settings.write("connection_id", nil) if @settings.read("connection_id") == orphan }
+        @host.defer { @settings.write(ABANDONED, orphan) }
       end
       @revocable = revocable || @refresh_token || @in_flight || @revocable
       @access_token = nil
@@ -514,11 +532,64 @@ module PhComposerElements
       transition("reauthorization_required", Refusals::REAUTHORIZE.diagnostic) if @connection_id
     end
 
-    # Best effort: the service answers 200 for any well-formed request.
+    # Worker thread, never under the lock: owes the revoke, then sends it.
     def revoke(token)
-      @api.revoke(token)
+      @mutex.synchronize { @credentials.owe(token) }
+      settle_revoke(token)
+    end
+
+    # Under the lock. The refresh credential stored for `connection_id` when none is in memory (a
+    # restore whose read the store refused), so it can still be revoked; nil when unreadable.
+    def stored_token(connection_id)
+      connection_id && @credentials.read(connection_id)&.refresh_token
+    rescue Refusal
+      nil
+    end
+
+    # Under the lock, best effort: the pointer back on `connection_id` (nil clears it). True when
+    # it is there.
+    def repoint(connection_id)
+      return @credentials.unpoint unless connection_id
+
+      @credentials.point(connection_id)
+      true
     rescue Refusal
       false
+    end
+
+    # Under the lock, at start. A credential both restored and owed a revoke was being disconnected
+    # or replaced when the last process ended: it is never used again.
+    def abandon_owed(owed)
+      return unless @refresh_token && owed.include?(@refresh_token)
+
+      @credentials.unpoint
+      @credentials.delete(@connection_id)
+      clear_memory
+      transition("disconnected", nil)
+    end
+
+    # Any thread: revokes an owed credential off the main thread.
+    def retire(token)
+      @host.async(-> { settle_revoke(token) }, ->(_result, _error) {})
+    end
+
+    # Worker thread. Revokes `token` and forgets the debt once the service has answered, or has
+    # refused it in its own words. A request that never arrived, a lost or unreadable answer, a
+    # rate limit, a server error or a refusal without the service's code (an edge or a proxy)
+    # keeps it owed for the next start. A token too malformed to send is forgotten.
+    def settle_revoke(token)
+      settled = begin
+        @api.revoke(token)
+      rescue Http::Unsent, Http::Lost
+        false
+      rescue NativeApi::ServiceRefusal => error
+        error.status < 500 && error.status != 429 && !error.code.start_with?("http.") &&
+          !RETRYABLE.include?(error.code)
+      rescue Refusal
+        true
+      end
+      @mutex.synchronize { @credentials.paid(token) } if settled
+      settled
     end
   end
 end

@@ -27,7 +27,7 @@ module LocalStack
   # What a passing run records. `rows` and `seconds` vary and are reported, not compared.
   EXPECTED = {
     "authorizing" => true, "connected" => true, "callback_answer" => "200", "label_is_firm" => true,
-    "stored_items" => 1, "store_has_refresh_only" => true, "settings_has_connection_id" => true,
+    "stored_items" => 2, "store_has_refresh_only" => true, "store_points_at_connection" => true,
     "unchanged_reuses_snapshot" => true, "use_check" => "allowed", "refresh_rotated" => true,
     "after_refresh_state" => "connected", "restart_state" => "connected", "restart_refresh" => "connected",
     "reuse_refused" => [401, "auth.revoked"], "after_reuse" => [401, "auth.revoked"],
@@ -77,9 +77,11 @@ module LocalStack
     end
     receipt["label_is_firm"] = status["label"] == "PH-Elements: #{firm}"
     receipt["stored_items"] = store.items.length
-    stored = store.items.values.first.to_s
+    stored = store.items[[PhComposerElements::Seam::PROVIDER_KIND, status["connection_id"]]].to_s
     receipt["store_has_refresh_only"] = stored.include?("refresh_token") && !stored.include?("access_token")
-    receipt["settings_has_connection_id"] = settings.read("connection_id") == status["connection_id"]
+    receipt["store_points_at_connection"] =
+      PhComposerElements::Credentials.new(store, PhComposerElements::Seam::PROVIDER_KIND, :issuer => config.issuer)
+                                     .pointer == status["connection_id"]
     return receipt unless receipt["connected"]
 
     reader = PhComposerElements::Reader.new(connection, api)
@@ -100,10 +102,11 @@ module LocalStack
       receipt["use_check"] = checked["decision"]
     end
 
-    before = store.items.values.first
+    item = [PhComposerElements::Seam::PROVIDER_KIND, connection.status["connection_id"]]
+    before = store.items[item]
     offset += 400
     connection.with_access { nil }
-    receipt["refresh_rotated"] = store.items.values.first != before
+    receipt["refresh_rotated"] = store.items[item] != before
     receipt["after_refresh_state"] = connection.status["state"]
 
     # A restart finds the connection by its public ID and refreshes from the stored credential.
@@ -136,7 +139,7 @@ module LocalStack
     fresh_id = fresh.status["connection_id"]
     receipt["listed_before_disconnect"] = consent.listed.include?(fresh_id)
     fresh.disconnect
-    drive(5) { !consent.listed.include?(fresh_id) }
+    drive(5) { !consent.listed.include?(fresh_id) && store.items.empty? }
     receipt["listed_after_disconnect"] = consent.listed.include?(fresh_id)
     receipt["disconnected"] = fresh.status["state"]
     receipt["store_after_disconnect"] = store.items.length

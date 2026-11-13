@@ -94,6 +94,96 @@ module PhElementsHost
     e.code
   end
 
+  # The store's view without a value: the pointer's connection ID (public), whether it names the
+  # connection in memory, and how many revokes are owed. A refused read is its code.
+  def store_state
+    credentials = connection.instance_variable_get(:@credentials)
+    pointer = credentials.pointer
+    { "pointer" => pointer, "pointer_matches" => pointer == connection.connection_id,
+      "owed_revokes" => credentials.owed.length }
+  rescue PhComposerElements::Refusal => e
+    { "error" => e.code }
+  end
+
+  # The loopback port a sign-in in progress listens on, for the port collision check; nil when none.
+  def callback_port
+    waiting = connection.instance_variable_get(:@waiting)
+    waiting && Integer(waiting.redirect_uri[/:(\d+)\//, 1])
+  end
+
+  # A copy (see `copy`) with the wall time SketchUp's main thread spent in it, in milliseconds; the
+  # use-check runs inside it (ph-composer-elements#9).
+  def timed_copy(kind, choice, **options)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    result = copy(kind, choice, **options)
+    { "elapsed_ms" => ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round,
+      "status" => result["status"], "code" => result["code"] }
+  end
+
+  # Holds the next use-check `seconds` before it is sent and touches `marker` when the hold starts,
+  # so a record can be deleted or archived in the browser while the copy waits. Keep `seconds` under
+  # the connector's 4 s bound, or the copy answers `unavailable` instead.
+  def hold_use_check!(marker, seconds: 3)
+    held = false
+    hold = Module.new do
+      define_method(:use_check) do |*args, **options|
+        unless held
+          held = true
+          File.write(marker, Time.now.utc.iso8601(3))
+          sleep seconds
+        end
+        super(*args, **options)
+      end
+    end
+    PhComposerElements::NativeApi.prepend(hold)
+    nil
+  end
+
+  # Records every native request from now on as method, path with IDs masked, and status or
+  # refusal code; never a header, query or body. Read it back with `http_trace`.
+  TRACE = Module.new do
+    def call(type, path, *rest)
+      response = super
+      PhElementsHost.record_http(type, path, response.status)
+      response
+    rescue PhComposerElements::Refusal => e
+      PhElementsHost.record_http(type, path, e.code)
+      raise
+    end
+  end
+
+  def trace_http!
+    @http_trace = []
+    PhComposerElements::Http.prepend(TRACE) unless PhComposerElements::Http.ancestors.include?(TRACE)
+    nil
+  end
+
+  def record_http(type, path, outcome)
+    @http_trace&.push([type.name.split("::").last.upcase,
+                       path.split("?").first.gsub(/[0-9a-f]{8}-[0-9a-f-]{27}/, ":id"), outcome])
+  end
+
+  def http_trace
+    @http_trace
+  end
+
+  # Holds the next manifest request `seconds` before it is sent, so a hosted load stays `loading`
+  # long enough to see the sidebar's loading state, Cancel it, or Disconnect under it.
+  def hold_load!(seconds: 15)
+    held = false
+    hold = Module.new do
+      define_method(:manifest) do |*args, **options|
+        unless held
+          held = true
+          sleep seconds
+        end
+        super(*args, **options)
+      end
+    end
+    PhComposerElements::NativeApi.prepend(hold)
+    nil
+  end
+
   # Captures the consent URL instead of (or as well as) opening it, so a test browser can drive it.
   # Read it back with `PhElementsHost.consent_url`.
   def capture_consent!(open: true)

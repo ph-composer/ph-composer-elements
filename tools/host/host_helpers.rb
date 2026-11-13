@@ -139,6 +139,51 @@ module PhElementsHost
     nil
   end
 
+  # Records every native request from now on as method, path with IDs masked, and status or
+  # refusal code; never a header, query or body. Read it back with `http_trace`.
+  TRACE = Module.new do
+    def call(type, path, *rest)
+      response = super
+      PhElementsHost.record_http(type, path, response.status)
+      response
+    rescue PhComposerElements::Refusal => e
+      PhElementsHost.record_http(type, path, e.code)
+      raise
+    end
+  end
+
+  def trace_http!
+    @http_trace = []
+    PhComposerElements::Http.prepend(TRACE) unless PhComposerElements::Http.ancestors.include?(TRACE)
+    nil
+  end
+
+  def record_http(type, path, outcome)
+    @http_trace&.push([type.name.split("::").last.upcase,
+                       path.split("?").first.gsub(/[0-9a-f]{8}-[0-9a-f-]{27}/, ":id"), outcome])
+  end
+
+  def http_trace
+    @http_trace
+  end
+
+  # Holds the next manifest request `seconds` before it is sent, so a hosted load stays `loading`
+  # long enough to see the sidebar's loading state, Cancel it, or Disconnect under it.
+  def hold_load!(seconds: 15)
+    held = false
+    hold = Module.new do
+      define_method(:manifest) do |*args, **options|
+        unless held
+          held = true
+          sleep seconds
+        end
+        super(*args, **options)
+      end
+    end
+    PhComposerElements::NativeApi.prepend(hold)
+    nil
+  end
+
   # Captures the consent URL instead of (or as well as) opening it, so a test browser can drive it.
   # Read it back with `PhElementsHost.consent_url`.
   def capture_consent!(open: true)

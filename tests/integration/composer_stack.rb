@@ -106,7 +106,7 @@ class ComposerStackTest < PhComposerTestCase
     receipt["source_revision_kept"] = source.is_a?(Hash) && source["source_revision"].is_a?(Integer) &&
                                       source["source_revision"].positive?
 
-    connection_id = store.items.keys.first&.last
+    connection_id = store.items.keys.map(&:last).find { |key| key.match?(/\A[0-9a-f-]{36}\z/) }
     receipt["disconnected"] = lifecycle("disconnect").dig("value", "state")
     drive(10) { !@consent.listed.include?(connection_id) && store.items.empty? }
     receipt["listed_after_disconnect"] = @consent.listed.include?(connection_id)

@@ -273,7 +273,7 @@ class ConnectionTest < ConnectorTest
     assert_equal "disconnected", connection.status["state"]
     assert_empty connection_items
     assert_nil pointer
-    assert_equal [[PROVIDER, PhComposerElements::Credentials::OWED]], @store.items.keys, "the revoke is still owed"
+    assert_equal [[PROVIDER, owed_key]], @store.items.keys, "the revoke is still owed"
   end
 
   # A quit right after Disconnect (#10): the revoke never ran, so the next start sends it once,
@@ -292,7 +292,7 @@ class ConnectionTest < ConnectorTest
     connection.disconnect
     pump(0.2)
     assert_empty @broker.revoked_tokens
-    assert_equal [[PROVIDER, PhComposerElements::Credentials::OWED]], @store.items.keys
+    assert_equal [[PROVIDER, owed_key]], @store.items.keys
     restarted = build
     assert_equal "disconnected", restarted.status["state"]
     drive { @store.items.empty? }
@@ -308,7 +308,7 @@ class ConnectionTest < ConnectorTest
     @broker.override("POST /broker/revoke") { |_request, _query| FakeService.json(403, {}) }
     connection.disconnect
     pump(0.3)
-    assert_equal [[PROVIDER, PhComposerElements::Credentials::OWED]], @store.items.keys
+    assert_equal [[PROVIDER, owed_key]], @store.items.keys
     @broker.override("POST /broker/revoke") { |request, _query| pass_through(request) }
     build
     drive { @store.items.empty? }
@@ -329,14 +329,17 @@ class ConnectionTest < ConnectorTest
     assert_empty @broker.live
   end
 
-  # An owed revoke is bound to the issuer that minted the credential, like the credential itself.
-  def test_a_revoke_owed_to_another_issuer_is_never_sent
+  # An owed revoke is bound to the issuer that minted the credential, like the credential itself:
+  # another issuer's is neither sent nor erased.
+  def test_a_revoke_owed_to_another_issuer_is_never_sent_or_erased
     other = "phe_rt.other-#{SecureRandom.hex(16)}"
-    @store.items[[PROVIDER, PhComposerElements::Credentials::OWED]] =
-      JSON.generate({ "v" => 1, "issuer" => "http://127.0.0.1:9/api/native/v2/broker", "tokens" => [other] }).b
-    build
-    pump(0.3)
+    elsewhere = PhComposerElements::Credentials.new(@store, PROVIDER, :issuer => "http://127.0.0.1:9/api/native/v2/broker")
+    elsewhere.owe(other)
+    connection = connect
+    connection.disconnect
+    drive { !@store.items.key?([PROVIDER, owed_key]) }
     refute(@broker.requests.any? { |request| request.body.to_s.include?(other) })
+    assert_equal [other], elsewhere.owed
   end
 
   # SketchUp keeps its defaults in memory until a clean quit (#12): a crash right after Connect
@@ -352,6 +355,47 @@ class ConnectionTest < ConnectorTest
     assert_equal 2, @broker.live.first.generation
   end
 
+  # A process that ends between the store writes of a new connection (the pointer moved, the
+  # credential not yet written) leaves a store a restart finishes from: the new credential is owed
+  # its revoke, and nothing usable is left that nothing points to.
+  def test_a_crash_while_a_new_connection_is_stored_leaves_it_owed_and_unused
+    image = nil
+    @store.define_singleton_method(:write) do |provider, key, value|
+      if image.nil? && key != PhComposerElements::Credentials::POINTER &&
+         !key.start_with?(PhComposerElements::Credentials::OWED)
+        image = items.dup
+        raise "the process ended here"
+      end
+      super(provider, key, value)
+    end
+    connection = build
+    connect(:connection => connection)
+    refute_nil image
+    newest = @broker.families.last.refresh
+    @store.singleton_class.send(:remove_method, :write)
+    @store.items.replace(image)
+    assert_equal [newest], PhComposerElements::Credentials.new(@store, PROVIDER, :issuer => @broker.config.issuer).owed
+    restarted = build
+    refute_equal "connected", restarted.status["state"]
+    drive { !@store.items.key?([PROVIDER, owed_key]) }
+    assert_empty connection_items
+    assert_empty @broker.live
+  end
+
+  # A replacement sign-in the store cannot record leaves the connection already held, pointer included.
+  def test_a_replacement_the_store_refuses_keeps_the_connection_already_held
+    connection = connect
+    held = connection.status
+    @store.fail_writes = true
+    connect(:connection => connection)
+    @store.fail_writes = false
+    assert_equal held, connection.status
+    assert_equal held["connection_id"], pointer
+    @now += 400
+    connection.with_access { nil }
+    assert_equal 2, @broker.live.find { |family| family.connection_id == held["connection_id"] }.generation
+  end
+
   def test_reconnecting_replaces_and_revokes_the_previous_connection
     connection = connect
     old = @broker.live.first
@@ -359,7 +403,7 @@ class ConnectionTest < ConnectorTest
     drive { old.revoked }
     refute_equal old.connection_id, connection.status["connection_id"]
     assert_equal [[PROVIDER, @broker.live.first.connection_id]], connection_items.keys
-    drive { !@store.items.key?([PROVIDER, PhComposerElements::Credentials::OWED]) }
+    drive { !@store.items.key?([PROVIDER, owed_key]) }
   end
 
   def test_a_cancelled_re_sign_in_keeps_the_connection_already_held
@@ -1040,14 +1084,19 @@ class ConnectionTest < ConnectorTest
 
   # Nothing in the store can be sent: at most the no-credential marker of a refused connection.
   def assert_no_credential_stored
-    refute @store.items.key?([PROVIDER, PhComposerElements::Credentials::OWED])
+    refute @store.items.key?([PROVIDER, owed_key])
     connection_items.each_value { |value| assert_equal({ "v" => 1, "spent" => true }, JSON.parse(value)) }
   end
 
   # The connections' own items: the store less its pointer and owed revokes.
   def connection_items
-    fixed = [PhComposerElements::Credentials::POINTER, PhComposerElements::Credentials::OWED]
-    @store.items.reject { |(_provider, key), _value| fixed.include?(key) }
+    @store.items.reject do |(_provider, key), _value|
+      key == PhComposerElements::Credentials::POINTER || key.start_with?(PhComposerElements::Credentials::OWED)
+    end
+  end
+
+  def owed_key
+    PhComposerElements::Credentials.new(@store, PROVIDER, :issuer => @broker.config.issuer).owed_key
   end
 
   def pointer

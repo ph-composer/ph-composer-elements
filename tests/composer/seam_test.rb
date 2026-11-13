@@ -133,8 +133,8 @@ class ComposerSeamTest < PhComposerTestCase
     assert_equal "PH-Elements: Synthetic Firm", listed.fetch("label")
     family = @broker.live.first
     items = PhComposer::Library::Connection::CredentialStore.backend.items
-    assert_equal [[KIND, family.connection_id], [KIND, PhComposerElements::Credentials::POINTER]], items.keys
-    assert_equal family.refresh, JSON.parse(items.values.first).fetch("refresh_token")
+    assert_equal [[KIND, PhComposerElements::Credentials::POINTER], [KIND, family.connection_id]].sort, items.keys.sort
+    assert_equal family.refresh, JSON.parse(items.fetch([KIND, family.connection_id])).fetch("refresh_token")
     assert_no_secret(listed)
   end
 
@@ -308,7 +308,8 @@ class ComposerSeamTest < PhComposerTestCase
     @broker.close
     assert_equal "disconnected", lifecycle("remove").dig("value", "state")
     # Only the revoke stays, owed until the service answers.
-    assert_equal [[KIND, PhComposerElements::Credentials::OWED]],
+    owed = PhComposerElements::Credentials.new(nil, KIND, :issuer => @broker.config.issuer).owed_key
+    assert_equal [[KIND, owed]],
                  PhComposer::Library::Connection::CredentialStore.backend.items.keys
   end
 

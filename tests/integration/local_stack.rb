@@ -77,7 +77,7 @@ module LocalStack
     end
     receipt["label_is_firm"] = status["label"] == "PH-Elements: #{firm}"
     receipt["stored_items"] = store.items.length
-    stored = store.items.values.first.to_s
+    stored = store.items[[PhComposerElements::Seam::PROVIDER_KIND, status["connection_id"]]].to_s
     receipt["store_has_refresh_only"] = stored.include?("refresh_token") && !stored.include?("access_token")
     receipt["store_points_at_connection"] =
       PhComposerElements::Credentials.new(store, PhComposerElements::Seam::PROVIDER_KIND, :issuer => config.issuer)
@@ -102,10 +102,11 @@ module LocalStack
       receipt["use_check"] = checked["decision"]
     end
 
-    before = store.items.values.first
+    item = [PhComposerElements::Seam::PROVIDER_KIND, connection.status["connection_id"]]
+    before = store.items[item]
     offset += 400
     connection.with_access { nil }
-    receipt["refresh_rotated"] = store.items.values.first != before
+    receipt["refresh_rotated"] = store.items[item] != before
     receipt["after_refresh_state"] = connection.status["state"]
 
     # A restart finds the connection by its public ID and refreshes from the stored credential.

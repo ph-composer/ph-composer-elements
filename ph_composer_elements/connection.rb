@@ -320,40 +320,30 @@ module PhComposerElements
       end
     end
 
-    # Worker thread: stores the new connection's credential, points at it, then makes it current. A
-    # failed write leaves no usable new connection: it is revoked and a new sign-in is needed. A
-    # connection this one replaces is erased and revoked, owed until the service answers.
+    # Worker thread: stores the new connection and makes it current, under the lock, so a cancelled
+    # attempt writes nothing. Each store write leaves a state a restart can finish from: the new
+    # credential (and any connection it replaces) is owed its revoke before the pointer moves, the
+    # pointer moves before the credential is written, and the new credential's debt is settled only
+    # once it is stored. A failed write leaves the connection held before, if any; the new one is
+    # revoked.
     def adopt(attempt, tokens)
-      begin
-        @credentials.write(tokens.connection_id, :refresh_token => tokens.refresh_token,
-                                                 :library_id => tokens.library_id)
-      rescue Refusal
-        revoke(tokens.refresh_token)
-        @mutex.synchronize do
-          if attempt == @attempt
-            @prior = nil
-            transition("reauthorization_required", Refusals::REAUTHORIZE.diagnostic)
-          end
-        end
-        raise
-      end
       current, replaced = @mutex.synchronize do
         next [false, nil] unless attempt == @attempt
 
         prior = [@connection_id, [@refresh_token, @in_flight, @revocable].compact.first || stored_token(@connection_id)]
-        # The replaced connection is owed its revoke before the pointer moves off it, and the pointer
-        # moves under the lock, so neither a crash nor a cancelled attempt leaves a usable credential
-        # that nothing points to or owes.
         replacing = prior[0] && prior[0] != tokens.connection_id && prior[1]
+        @credentials.owe(tokens.refresh_token)
         @credentials.owe(prior[1]) if replacing
         begin
           @credentials.point(tokens.connection_id)
+          @credentials.write(tokens.connection_id, :refresh_token => tokens.refresh_token,
+                                                   :library_id => tokens.library_id)
         rescue Refusal
-          @credentials.paid(prior[1]) if replacing
-          @prior = nil
-          transition("reauthorization_required", Refusals::REAUTHORIZE.diagnostic)
-          next [:unpointed, nil]
+          # The held connection stays; it stays owed only if the pointer cannot go back to it.
+          @credentials.paid(prior[1]) if repoint(prior[0]) && replacing
+          next [:unstored, nil]
         end
+        @credentials.paid(tokens.refresh_token)
         clear_memory
         @connection_id = tokens.connection_id
         @library_id = tokens.library_id
@@ -366,7 +356,7 @@ module PhComposerElements
         [true, prior]
       end
       unless current == true
-        @credentials.delete(tokens.connection_id)
+        @credentials.delete(tokens.connection_id) if current
         revoke(tokens.refresh_token)
         raise Refusal, current ? "credential.write_failed" : "callback.cancelled"
       end
@@ -554,6 +544,17 @@ module PhComposerElements
       connection_id && @credentials.read(connection_id)&.refresh_token
     rescue Refusal
       nil
+    end
+
+    # Under the lock, best effort: the pointer back on `connection_id` (nil clears it). True when
+    # it is there.
+    def repoint(connection_id)
+      return @credentials.unpoint unless connection_id
+
+      @credentials.point(connection_id)
+      true
+    rescue Refusal
+      false
     end
 
     # Under the lock, at start. A credential both restored and owed a revoke was being disconnected

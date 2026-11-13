@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "digest"
 require "json"
 require_relative "refusal"
 
@@ -22,6 +23,8 @@ module PhComposerElements
   class Credentials
     VERSION = 1
     POINTER = "current"
+    # Owed revokes are kept per issuer (`revoke-owed-` and a digest of the issuer), so a changed
+    # developer origin neither sends nor erases another issuer's.
     OWED = "revoke-owed"
     # Enough for every Disconnect and replacement between two starts; the oldest goes first.
     OWED_LIMIT = 8
@@ -46,7 +49,10 @@ module PhComposerElements
       @store = store
       @provider_id = provider_id
       @issuer = issuer
+      @owed_key = "#{OWED}-#{Digest::SHA256.hexdigest(issuer.to_s)[0, 16]}"
     end
+
+    attr_reader :owed_key
 
     def write(connection_id, refresh_token:, library_id:)
       value = JSON.generate({ "v" => VERSION, "issuer" => @issuer, "refresh_token" => refresh_token,
@@ -162,7 +168,7 @@ module PhComposerElements
     private
 
     def owed_list
-      value = @store.read(@provider_id, OWED)
+      value = @store.read(@provider_id, @owed_key)
       return [] if value.nil?
 
       data = JSON.parse(value.dup.force_encoding(Encoding::UTF_8))
@@ -173,9 +179,10 @@ module PhComposerElements
 
     def save_owed(tokens)
       if tokens.empty?
-        @store.delete(@provider_id, OWED)
+        @store.delete(@provider_id, @owed_key)
       else
-        @store.write(@provider_id, OWED, JSON.generate({ "v" => VERSION, "issuer" => @issuer, "tokens" => tokens }))
+        value = JSON.generate({ "v" => VERSION, "issuer" => @issuer, "tokens" => tokens })
+        @store.write(@provider_id, @owed_key, value)
       end
       true
     rescue StandardError, ScriptError

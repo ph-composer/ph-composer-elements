@@ -26,8 +26,10 @@ module PhComposerElements
     # Owed revokes are kept per issuer (`revoke-owed-` and a digest of the issuer), so a changed
     # developer origin neither sends nor erases another issuer's.
     OWED = "revoke-owed"
-    # Enough for every Disconnect and replacement between two starts; the oldest goes first.
+    # Enough for every Disconnect and replacement between two starts; the oldest goes first, also
+    # when the list would not fit PH-Composer's item size (its CredentialStore::MAX_BYTES).
     OWED_LIMIT = 8
+    ITEM_BYTES = 2_560
 
     # The stored secret. `inspect` names the Library only.
     class Stored
@@ -144,8 +146,9 @@ module PhComposerElements
     # Best effort: records that `token` is owed a revoke. False when the store refused, and a list
     # that could not be read is never written over.
     def owe(token)
-      tokens = (owed_list - [token]) + [token]
-      save_owed(tokens.last(OWED_LIMIT))
+      tokens = ((owed_list - [token]) + [token]).last(OWED_LIMIT)
+      tokens = tokens.drop(1) while tokens.length > 1 && owed_value(tokens).bytesize > ITEM_BYTES
+      save_owed(tokens)
     rescue StandardError, ScriptError
       false
     end
@@ -177,12 +180,15 @@ module PhComposerElements
       Array(data["tokens"]).select { |token| token.is_a?(String) && !token.empty? }
     end
 
+    def owed_value(tokens)
+      JSON.generate({ "v" => VERSION, "issuer" => @issuer, "tokens" => tokens })
+    end
+
     def save_owed(tokens)
       if tokens.empty?
         @store.delete(@provider_id, @owed_key)
       else
-        value = JSON.generate({ "v" => VERSION, "issuer" => @issuer, "tokens" => tokens })
-        @store.write(@provider_id, @owed_key, value)
+        @store.write(@provider_id, @owed_key, owed_value(tokens))
       end
       true
     rescue StandardError, ScriptError

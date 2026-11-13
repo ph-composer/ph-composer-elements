@@ -342,6 +342,16 @@ class ConnectionTest < ConnectorTest
     assert_equal [other], elsewhere.owed
   end
 
+  # The owed list fits PH-Composer's item size: the oldest debts go first, never the newest.
+  def test_owed_revokes_drop_the_oldest_to_fit_the_stores_item_size
+    credentials = PhComposerElements::Credentials.new(@store, PROVIDER, :issuer => @broker.config.issuer)
+    tokens = Array.new(6) { |index| "phe_rt.#{index}.#{'x' * 500}" }
+    tokens.each { |token| assert credentials.owe(token) }
+    assert_operator @store.items.fetch([PROVIDER, owed_key]).bytesize, :<=, PhComposerElements::Credentials::ITEM_BYTES
+    assert_equal tokens.last(credentials.owed.length), credentials.owed
+    assert_operator credentials.owed.length, :<, tokens.length
+  end
+
   # SketchUp keeps its defaults in memory until a clean quit (#12): a crash right after Connect
   # still finds the connection, and its stored credential is not orphaned.
   def test_a_crash_right_after_connect_keeps_the_connection

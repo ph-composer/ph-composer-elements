@@ -17,7 +17,7 @@ A SketchUp extension that connects [PH-Composer](https://github.com/ph-composer/
 [Website](https://ph-composer.com) ·
 [Security](#security-issues)
 
-> **Status: in development, private, not released.** Needs a PH-Composer build with the hosted Library connection seam (Library provider contract version 2, on PH-Composer's `main` since 2026-11-02). With an older PH-Composer, the extension loads, registers nothing, and prints one line to the Ruby Console. It has not yet been checked on a SketchUp host.
+> **Status: 0.1.0, an early release for PH-Elements design partners.** Checked on macOS with SketchUp 2026, the one supported host for now; Windows and SketchUp 2023 to 2025 are not yet checked. Needs a PH-Composer build with the hosted Library connection seam (Library provider contract version 2, on PH-Composer's `main` since 2026-11-02). With an older PH-Composer, the extension loads, registers nothing, and prints one line to the Ruby Console. Connecting needs a PH-Elements account in a firm.
 
 ## What it does
 
@@ -38,7 +38,7 @@ The refresh credential is kept in the operating system's credential store throug
 
 ## Install
 
-Requires SketchUp 2023 or later (Ruby 2.7.2 or later) and a PH-Composer build with contract version 2.
+Requires a PH-Composer build with contract version 2. Supported: macOS with SketchUp 2026. The code targets SketchUp 2023 or later (Ruby 2.7.2 or later), but other hosts are not yet checked.
 
 1. Build the package: `make rbz` writes `build/ph_composer_elements.rbz`.
 2. In SketchUp, open **Extensions > Extension Manager**, choose **Install Extension**, and pick the `.rbz`. Approve the unsigned-extension prompt if SketchUp shows one.
